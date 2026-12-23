@@ -116,6 +116,42 @@ fn build_inkling2_fixture(looped: bool) -> TempDir {
     dir
 }
 
+fn build_muse_glimmer_fixture() -> TempDir {
+    let dir = TempDir::new("muse_glimmer");
+    let (h, inter, vocab, nl, nh, nkv, hd) = (32, 64, 48, 4, 2, 1, 16);
+    let cfg = json!({
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "model_type": "muse_glimmer_text", "hidden_size": h, "num_hidden_layers": nl,
+            "vocab_size": vocab, "num_attention_heads": nh, "num_key_value_heads": nkv,
+            "head_dim": hd, "intermediate_size": inter, "sliding_window": 4,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            "layer_rope_theta": [500000.0, 500000.0, 500000.0, 0.0],
+            "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8, "qk_scale_factor": 2.5,
+            "output_multiplier": 0.2, "final_logit_softcapping": 20.0,
+            "max_position_embeddings": 128, "eos_token_id": 1
+        }
+    });
+    let (mut fx, p, qd, kvd) = (Fixture::default(), "model.language_model", nh * hd, nkv * hd);
+    fx.bf16(format!("{p}.embed_tokens.weight"), &[vocab, h], 1, 0.3);
+    fx.bf16("lm_head.weight", &[vocab, h], 2, 0.3);
+    fx.f32(format!("{p}.norm.weight"), &[h], |_| 1.0);
+    for i in 0..nl {
+        let lp = format!("{p}.layers.{i}");
+        for k in ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"] {
+            fx.f32(format!("{lp}.{k}.weight"), &[h], |_| 0.0);
+        }
+        for (name, sh, sd) in [
+            ("self_attn.q_proj", [qd, h], 10), ("self_attn.k_proj", [kvd, h], 20),
+            ("self_attn.v_proj", [kvd, h], 30), ("self_attn.gate_proj", [qd, h], 40),
+            ("self_attn.o_proj", [h, qd], 50), ("mlp.gate_proj", [inter, h], 60),
+            ("mlp.up_proj", [inter, h], 70), ("mlp.down_proj", [h, inter], 80),
+        ] { fx.bf16(format!("{lp}.{name}.weight"), &sh, sd + i, 0.2); }
+    }
+    fx.write(&dir, &cfg);
+    dir
+}
+
 #[test]
 fn inkling2_looped_and_non_looped_synthetic_batched_matches_single_step() {
     for looped in [true, false] {
@@ -137,3 +173,28 @@ fn inkling2_looped_and_non_looped_synthetic_batched_matches_single_step() {
     }
 }
 
+#[test]
+fn muse_glimmer_synthetic_device_backend_matches_cpu_reference() {
+    let dir = build_muse_glimmer_fixture();
+    let prompt = [3u32, 11, 7, 19, 5, 2];
+    // SAFETY: synthetic fixture directory is immutable for this test.
+    let ckpt_cpu = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+    let mut d_cpu = ckpt_cpu.decoder().unwrap();
+    let l_cpu = d_cpu.prefill(&prompt).unwrap();
+    assert!(l_cpu.len() == 48 && l_cpu.iter().all(|v| v.is_finite() && v.abs() <= 20.0));
+    let t_cpu = greedy_token(&l_cpu).unwrap();
+    let t_cpu2 = d_cpu.greedy(&[t_cpu]).unwrap();
+
+    // SAFETY: synthetic fixture directory is immutable for this test.
+    let mut ckpt_gpu = unsafe { Checkpoint::open(&dir.0) }.unwrap();
+    ckpt_gpu.set_shared_cache_bytes(16 << 20);
+    let mut d_gpu = ckpt_gpu.decoder().unwrap();
+    let l_gpu = d_gpu.prefill(&prompt).unwrap();
+    for (i, (&a, &b)) in l_cpu.iter().zip(&l_gpu).enumerate() {
+        assert!((a - b).abs() < 5e-4, "muse_glimmer logit[{i}]: cpu={a} gpu={b}");
+    }
+    assert_eq!(t_cpu, greedy_token(&l_gpu).unwrap());
+    let w0 = ckpt_gpu.metal_waits();
+    assert_eq!(t_cpu2, d_gpu.greedy(&[t_cpu]).unwrap());
+    assert_eq!(ckpt_gpu.metal_waits() - w0, 1);
+}

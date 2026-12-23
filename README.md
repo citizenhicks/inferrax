@@ -148,21 +148,34 @@ By default, tiny routers/gates, wide-residual `mix_weight`, `.mtp.` layers, rout
 | **Mistral Large 5** (`mistral_large5`) | Metal 4.1 NAX prefill & decode: 3-stream wide residual, multi-step GDP, sparse-indexer MQA, clamped squared-ReLU shortcut MoE | Up to **131,072** tokens (DSA sparse indexer); native **MTP** |
 | **Qwen4 MoE** (`qwen4_moe_text`) | 4-stream hyperconnections, sharded n-gram PLE, hybrid GatedDeltaNet + GQA, routed/shared MoE | Up to **65,536+** tokens; **DFlash2** (`mxfp4`/`int4`/`int8`/`bf16`) |
 | **Qwen3.5 / Qwen3-Next** (`qwen3_5*`, `qwen3_next`) | Metal 4.1 single-CB execution + Walsh-Hadamard 2-bit NAX prefill (Prism Bonsai 27B) | 64-layer dense 2-bit & hybrid MoE fixtures |
+| **Inkling-2** (`inkling2_loop_text`, `inkling2_text`) | Plug-in `ModelBackend` on `ComputeBackend`: looped Block AttnRes, cross-pass message gates, static/dynamic causal short convs, relative-bias + sink GQA, bounded SLRU-slabbed NVFP4/MXFP8/MXFP4 MoE (`SiTU-GLU`), `tml_v0` dynamic tool calling | Up to **1M** tokens (3:1 SWA + Full); single-CB decode (`1 wait/tok`) |
+| **Muse-Glimmer** (`muse_glimmer_text`) | Plug-in `ModelBackend` on `ComputeBackend`: normed embeddings, 3:1 SWA-RoPE / Full-NoPE GQA with sigmoid output gate, 4× unit-offset sandwich RMSNorms, SwiGLU MLP, ATEM dynamic tool calling | Single-CB decode (`1 wait/tok`); on-load `--quant` (`mxfp4`/`nvfp4`/`bf16`) |
+
+## Pluggable model & hardware-agnostic backend architecture
+
+New architectures plug in without modifying `Decoder`, `Scheduler`, `Server`, or Metal code:
+
+- **`src/backend/mod.rs` (`ComputeBackend`)** — Hardware-agnostic seam exposing opaque `DeviceBuf`, `WeightRef`, `SlabRef`, `StateSnapshot`, and typed `PrimOp` / `OpStream` commands. Apple Silicon Metal lives behind `src/backend/metal.rs` + `native/primitives.{metal,inc}`; future CUDA, ROCm, Vulkan, or CPU backends drop into this seam without touching model definitions.
+- **`src/models/mod.rs` (`ModelBackend`)** — Registry plus shared `DeviceKvPool` (race-free SWA rings & growing full-attention KV), `emit_device_head`, and `Cfg` helpers. Adding a new model only requires implementing `ModelBackend` in `src/models/<arch>.rs` and registering its `model_type` in `open_model`.
+- **`src/primitives/`** — Reusable CPU reference primitives & parity oracles (RMSNorm, L2 clip, RoPE, causal conv1d, Block AttnRes, GQA with SWA/rel-bias/sinks, biased sigmoid MoE, loop schedules).
+- **Dynamic tool calling (`src/server.rs`)** — OpenAI (`/v1/chat/completions`, SSE) and Anthropic (`/v1/messages`) endpoints support changing tool definitions per turn across Qwen, Mistral 5, Inkling-2 (`tml_v0`), and Muse-Glimmer (`ATEM`) with streaming reasoning + tool-call parsers.
 
 ## Repository layout
 
+- `src/backend/`, `native/primitives.{metal,inc}` — hardware-agnostic `ComputeBackend` trait + single-command-buffer Metal primitive engine.
+- `src/models/`, `src/primitives/` — pluggable `ModelBackend` registry (`inkling2`, `muse_glimmer`) and reusable neural network primitives.
 - `src/quant.rs`, `native/quant.{metal,inc}` — 12-format weight quantization + dynamic activation quant + Metal 4.1 NAX & 4-row SIMD kernels (shared across all models).
 - `src/experts.rs`, `src/checkpoint.rs` — zero-copy mmap SafeTensors loader, on-load requantization, and bounded SLRU GPU expert slab pool.
 - `src/scheduler.rs`, `vendor/surgecore/` — eSurge continuous batching, multi-checkpoint rolling prefix cache with rollback, and speculative verification.
 - `src/dflash2.rs`, `native/dflash2.{metal,inc}` — independent Rust/Metal DFlash2 draft model runtime with adaptive Dinkelbach depth sizing.
-- `src/server.rs`, `src/ui.rs` — zero-dependency OpenAI/Anthropic HTTP/SSE server, tool/thinking parsers, and live terminal telemetry deck.
-- `src/mistral5.rs`, `src/qwen4.rs`, `src/qwen35.rs`, `src/decoder.rs` — per-model execution graphs.
+- `src/server.rs`, `src/ui.rs` — zero-dependency OpenAI/Anthropic HTTP/SSE server, dynamic tool/thinking parsers, and live terminal telemetry deck.
+- `src/mistral5.rs`, `src/qwen4.rs`, `src/qwen35.rs`, `src/decoder.rs` — legacy built-in execution graphs and unified `Decoder`.
 
 ## Build & test
 
 ```bash
 cargo test --release --locked -p surgecore        # 52 scheduler core tests
-cargo test --release --locked --lib --tests       # 213 Rust + Metal GPU tests
+cargo test --release --locked --lib --tests       # 237 Rust + Metal GPU + plug-in tests
 ```
 
 ## License

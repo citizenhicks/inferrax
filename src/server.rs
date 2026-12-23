@@ -265,6 +265,7 @@ enum TemplateKind {
     ChatMl,
     Mistral,
     Inkling2,
+    MuseGlimmer,
     Raw,
 }
 
@@ -275,6 +276,7 @@ impl TemplateKind {
             Self::ChatMl => "chatml",
             Self::Mistral => "mistral",
             Self::Inkling2 => "inkling2",
+            Self::MuseGlimmer => "muse_glimmer",
             Self::Raw => "raw",
         }
     }
@@ -316,6 +318,11 @@ struct ChatTokenizer {
     inkling_end_msg: Option<u32>,
     inkling_end_sampling: Option<u32>,
     // Muse-Glimmer ATEM control tokens
+    mg_bos: Option<u32>,
+    mg_start: Option<u32>,
+    mg_message: Option<u32>,
+    mg_eom: Option<u32>,
+    mg_eot: Option<u32>,
 }
 
 impl ChatTokenizer {
@@ -384,6 +391,8 @@ impl ChatTokenizer {
 
         let kind = if (model_type.starts_with("inkling2") || has_inkling) && has_inkling {
             TemplateKind::Inkling2
+        } else if (model_type.starts_with("muse_glimmer") || has_mg) && has_mg {
+            TemplateKind::MuseGlimmer
         } else if (model_type.starts_with("qwen4") || model_type.starts_with("qwen3_5"))
             && im_start.is_some()
             && im_end.is_some()
@@ -433,6 +442,11 @@ impl ChatTokenizer {
             inkling_content_tool,
             inkling_end_msg,
             inkling_end_sampling,
+            mg_bos,
+            mg_start,
+            mg_message,
+            mg_eom,
+            mg_eot,
         })
     }
 
@@ -457,6 +471,7 @@ impl ChatTokenizer {
             || self.im_end == Some(id)
             || self.eos == Some(id)
             || self.inkling_end_sampling == Some(id)
+            || self.mg_eot == Some(id)
     }
 
     fn render_chat(
@@ -893,6 +908,68 @@ impl ChatTokenizer {
                 if !effort_emitted { emit_effort(&mut ids, &mut boundaries)?; }
                 initial_think_close = None;
             }
+            TemplateKind::MuseGlimmer => {
+                // Exact Muse-Glimmer ATEM protocol (`Muse-Glimmer-30B/chat_template.jinja`).
+                let (st, ms, eom, eot) = (self.mg_start.unwrap(), self.mg_message.unwrap(), self.mg_eom.unwrap(), self.mg_eot.unwrap());
+                if let Some(bos) = self.mg_bos { ids.push(bos); }
+                let rs = match effort {
+                    "off" | "none" => "none", "low" | "minimal" => "low",
+                    "medium" => "medium", "xhigh" | "max" => "high", other => other,
+                };
+                let push_atem = |ids: &mut Vec<u32>, hdr: &str, body: &str, end: u32| -> Result<(), String> {
+                    ids.push(st);
+                    ids.extend(self.encode_plain(hdr)?);
+                    ids.push(ms);
+                    ids.extend(self.encode_plain(body)?);
+                    ids.push(end);
+                    Ok(())
+                };
+                let format_sys = |base: &str| -> String {
+                    let mut sys = base.to_owned();
+                    if !sys.to_ascii_lowercase().contains("reasoning strength") {
+                        sys.push_str(&format!("\n\nReasoning strength: {rs}."));
+                    }
+                    if !extra_sys.is_empty() { sys.push_str("\n\n"); sys.push_str(extra_sys.trim_start_matches('\n')); }
+                    if !effective_tools.is_empty() { sys.push_str("\n\n"); sys.push_str(&render_atem_tool_defs(effective_tools)); }
+                    sys.push_str("\n\n");
+                    sys.push_str(&render_atem_valid_recipients(effective_tools));
+                    sys
+                };
+
+                if !messages.iter().any(|m| m.role == "system" || m.role == "developer") {
+                    push_atem(&mut ids, "system", &format_sys("You are a helpful AI assistant."), eot)?;
+                    boundaries.push(ids.len());
+                }
+                for (i, msg) in messages.iter().enumerate() {
+                    let role = if msg.role == "developer" { "system" } else { msg.role.as_str() };
+                    let next_same = messages.get(i + 1).is_some_and(|n| (if n.role == "developer" { "system" } else { n.role.as_str() }) == role);
+                    let end_tok = if next_same { eom } else { eot };
+                    match role {
+                        "system" => push_atem(&mut ids, "system", &format_sys(&msg.content), eot)?,
+                        "user" => push_atem(&mut ids, "user", &msg.content, eot)?,
+                        "tool" => {
+                            let tn = resolve_tool_name(messages, msg).unwrap_or("");
+                            push_atem(&mut ids, &format!("tool {tn}"), &format!("<tool_output name=\"{tn}\">\n{}\n</tool_output>", msg.content), eot)?;
+                        }
+                        "assistant" => {
+                            if !msg.reasoning.is_empty() { push_atem(&mut ids, "assistant to=self", &msg.reasoning, eom)?; }
+                            if !msg.tool_calls.is_empty() {
+                                for (ti, tc) in msg.tool_calls.iter().enumerate() {
+                                    let end = if ti + 1 == msg.tool_calls.len() { end_tok } else { eom };
+                                    push_atem(&mut ids, &format!("assistant to={}", tc.name), &render_atem_tool_call(tc), end)?;
+                                }
+                            } else {
+                                push_atem(&mut ids, "assistant to=user", &msg.content, end_tok)?;
+                            }
+                        }
+                        other => return Err(format!("unsupported message role: {other}")),
+                    }
+                    boundaries.push(ids.len());
+                }
+                ids.push(st);
+                ids.extend(self.encode_plain("assistant")?);
+                initial_think_close = Some("<|message|>");
+            }
             TemplateKind::Raw => {
                 let mut text = String::new();
                 if !extra_sys.is_empty() {
@@ -997,6 +1074,139 @@ fn render_inkling_tool_call(tc: &ToolCall) -> String {
     let args_sorted = canonical_json_value(&parsed);
     let name_json = Value::String(tc.name.clone()).to_string();
     format!("{{\"name\":{name_json},\"args\":{args_sorted}}}")
+}
+
+fn render_atem_tool_defs(tools: &[ToolSpec]) -> String {
+    let mut out = String::from(
+        "In this environment you have access to a set of tools you can use to answer the user's question.\n\n\
+         You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n\
+         <atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n\
+         <atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n\
+         </atem:invoke>\n</atem:function_calls>\n\n\
+         String and scalar parameters should be specified as is, while lists and objects should use JSON format.\n\
+         Here are the functions available in JSONSchema format:\n// Tool metadata\n",
+    );
+    let mut seen = Vec::new();
+    for t in tools {
+        let ns = t.name.split('.').next().unwrap_or(&t.name);
+        if !seen.contains(&ns) {
+            seen.push(ns);
+            out.push_str(&format!(
+                "{{\"name\": {}, \"description\": \"\"}}\n",
+                Value::String(ns.to_owned())
+            ));
+        }
+    }
+    out.push_str("// Function schemas");
+    for t in tools {
+        out.push_str(&format!(
+            "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+            Value::String(t.name.clone()),
+            Value::String(t.description.clone()),
+            t.parameters
+        ));
+    }
+    out
+}
+
+fn render_atem_valid_recipients(tools: &[ToolSpec]) -> String {
+    let mut recips = vec!["\"self\"".to_owned()];
+    let mut seen = Vec::new();
+    for t in tools {
+        let ns = t.name.split('.').next().unwrap_or(&t.name);
+        if !seen.contains(&ns) {
+            seen.push(ns);
+            recips.push(format!("\"{ns}.*\""));
+        }
+    }
+    recips.push("\"user\"".to_owned());
+    format!("# Valid recipients: {}.", recips.join(", "))
+}
+
+fn render_atem_tool_call(tc: &ToolCall) -> String {
+    let mut out = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+        tc.name
+    );
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&tc.arguments_json) {
+        for (k, v) in map {
+            out.push_str(&format!("<atem:parameter name=\"{k}\">"));
+            match v {
+                Value::String(s) => out.push_str(&s),
+                other => out.push_str(&other.to_string()),
+            }
+            out.push_str("</atem:parameter>\n");
+        }
+    }
+    out.push_str("</atem:invoke>\n</atem:function_calls>");
+    out
+}
+
+fn parse_atem_tool_calls(body: &str, mut next_id: impl FnMut() -> String) -> Vec<ToolCall> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(istart) = rest.find("<atem:invoke") {
+        rest = &rest[istart + "<atem:invoke".len()..];
+        let Some(gt) = rest.find('>') else { break };
+        let header = &rest[..gt];
+        rest = &rest[gt + 1..];
+        let name = header
+            .find("name=\"")
+            .and_then(|p| {
+                let s = &header[p + 6..];
+                s.find('"').map(|e| s[..e].to_owned())
+            })
+            .unwrap_or_default();
+        let (inner, after) = match rest.find("</atem:invoke>") {
+            Some(end) => (&rest[..end], &rest[end + "</atem:invoke>".len()..]),
+            None => (rest, ""),
+        };
+        rest = after;
+        if name.is_empty() {
+            continue;
+        }
+        let mut args = Map::new();
+        let mut pre = inner;
+        while let Some(pstart) = pre.find("<atem:parameter") {
+            pre = &pre[pstart + "<atem:parameter".len()..];
+            let Some(pgt) = pre.find('>') else { break };
+            let phead = &pre[..pgt];
+            pre = &pre[pgt + 1..];
+            let key = phead
+                .find("name=\"")
+                .and_then(|p| {
+                    let s = &phead[p + 6..];
+                    s.find('"').map(|e| s[..e].to_owned())
+                })
+                .unwrap_or_default();
+            let pend = pre.find("</atem:parameter>").unwrap_or(pre.len());
+            let raw_val = &pre[..pend];
+            if !key.is_empty() {
+                let trimmed = raw_val.trim();
+                let val = if trimmed.starts_with('{')
+                    || trimmed.starts_with('[')
+                    || matches!(trimmed, "true" | "false" | "null")
+                {
+                    serde_json::from_str::<Value>(trimmed)
+                        .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
+                } else {
+                    Value::String(raw_val.to_owned())
+                };
+                args.insert(key, val);
+            }
+            pre = if pend + "</atem:parameter>".len() <= pre.len() {
+                &pre[pend + "</atem:parameter>".len()..]
+            } else {
+                ""
+            };
+        }
+        out.push(ToolCall {
+            id: next_id(),
+            name,
+            arguments_json: Value::Object(args).to_string(),
+        });
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1290,6 +1500,8 @@ enum ParseMode {
     MistralToolCall,
     InklingHeader,
     InklingToolCall,
+    AtemHeader,
+    AtemToolCall,
 }
 
 impl StreamParser {
@@ -1308,10 +1520,10 @@ impl StreamParser {
                 .filter(|s| !s.is_empty())
                 .collect(),
             matched_stop: None,
-            mode: if initial_think_close.is_some() {
-                ParseMode::Thinking
-            } else {
-                ParseMode::Text
+            mode: match initial_think_close {
+                Some("<|message|>") => ParseMode::AtemHeader,
+                Some(_) => ParseMode::Thinking,
+                None => ParseMode::Text,
             },
             think_close: initial_think_close.unwrap_or("</think>"),
             tool_buf: String::new(),
@@ -1450,7 +1662,9 @@ impl StreamParser {
                         XmlTool(usize),
                         MistralTool(usize),
                         InklingModel(usize),
-                                                                StripToken(usize),
+                        AtemStart(usize),
+                        AtemCalls(usize),
+                        StripToken(usize),
                     }
                     const STRIP_TOKENS: [&str; 4] = [
                         "<|end_message|>",
@@ -1479,6 +1693,16 @@ impl StreamParser {
                     if let Some(p) = s.find("<|message_model|>") {
                         if earliest.is_none_or(|(best, _)| p < best) {
                             earliest = Some((p, OpenTag::InklingModel("<|message_model|>".len())));
+                        }
+                    }
+                    if let Some(p) = s.find("<|start|>") {
+                        if earliest.is_none_or(|(best, _)| p < best) {
+                            earliest = Some((p, OpenTag::AtemStart("<|start|>".len())));
+                        }
+                    }
+                    if let Some(p) = s.find("<atem:function_calls>") {
+                        if earliest.is_none_or(|(best, _)| p < best) {
+                            earliest = Some((p, OpenTag::AtemCalls("<atem:function_calls>".len())));
                         }
                     }
                     for tok in STRIP_TOKENS {
@@ -1522,6 +1746,22 @@ impl StreamParser {
                             self.tool_buf.clear();
                             self.mode = ParseMode::InklingHeader;
                         }
+                        Some((p, OpenTag::AtemStart(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.mode = ParseMode::AtemHeader;
+                        }
+                        Some((p, OpenTag::AtemCalls(len))) => {
+                            if p > 0 {
+                                out.push(OutputChunk::Text(s[..p].to_owned()));
+                            }
+                            cursor += p + len;
+                            self.tool_buf.clear();
+                            self.mode = ParseMode::AtemToolCall;
+                        }
                         Some((p, OpenTag::StripToken(len))) => {
                             if p > 0 {
                                 out.push(OutputChunk::Text(s[..p].to_owned()));
@@ -1539,8 +1779,12 @@ impl StreamParser {
                                         suffix_prefix_overlap(s, "<tool_call>"),
                                         suffix_prefix_overlap(s, "[TOOL_CALLS]"),
                                         suffix_prefix_overlap(s, "<|message_model|>"),
+                                        suffix_prefix_overlap(s, "<|start|>"),
+                                        suffix_prefix_overlap(s, "<atem:function_calls>"),
                                         suffix_prefix_overlap(s, "<|end_message|>"),
                                         suffix_prefix_overlap(s, "<|content_model_end_sampling|>"),
+                                        suffix_prefix_overlap(s, "<|eom|>"),
+                                        suffix_prefix_overlap(s, "<|eot|>"),
                                     ])
                                     .max()
                                     .unwrap_or(0)
@@ -1573,19 +1817,36 @@ impl StreamParser {
                     } else if eof { self.tool_buf.clear(); self.mode = ParseMode::Text; }
                     break;
                 }
-                ParseMode::InklingToolCall => {
+                ParseMode::AtemHeader => {
                     self.tool_buf.push_str(s);
-                    let split = self.tool_buf.find("<|end_message|>").map(|p| (p, Some(p + "<|end_message|>".len())))
+                    if let Some(pos) = self.tool_buf.find("<|message|>") {
+                        let is_think = self.tool_buf[..pos].contains("to=self");
+                        let rem = self.tool_buf[pos + "<|message|>".len()..].to_owned();
+                        self.tool_buf.clear();
+                        if is_think { self.think_close = "<|eom|>"; self.mode = ParseMode::Thinking; }
+                        else { self.mode = ParseMode::Text; }
+                        if !rem.is_empty() { owned = rem; cursor = 0; continue; }
+                    } else if eof { self.tool_buf.clear(); self.mode = ParseMode::Text; }
+                    break;
+                }
+                ParseMode::InklingToolCall | ParseMode::AtemToolCall => {
+                    let is_atem = self.mode == ParseMode::AtemToolCall;
+                    let close_tag = if is_atem { "</atem:function_calls>" } else { "<|end_message|>" };
+                    self.tool_buf.push_str(s);
+                    let split = self.tool_buf.find(close_tag).map(|p| (p, Some(p + close_tag.len())))
                         .or_else(|| (eof && !self.tool_buf.is_empty()).then_some((self.tool_buf.len(), None)));
                     if let Some((end, rem_start)) = split {
                         let buf = self.tool_buf[..end].to_owned();
                         let rem = rem_start.map(|rs| self.tool_buf[rs..].to_owned()).unwrap_or_default();
                         self.tool_buf.clear();
-                        let calls = parse_tool_call_body(&buf, || self.next_call_id());
+                        let calls = if is_atem { parse_atem_tool_calls(&buf, || self.next_call_id()) }
+                            else { parse_tool_call_body(&buf, || self.next_call_id()) };
                         if !calls.is_empty() {
                             out.extend(calls.into_iter().map(OutputChunk::ToolCall));
                         } else if !buf.is_empty() {
-                            out.push(OutputChunk::Text(buf));
+                            out.push(OutputChunk::Text(if !is_atem { buf } else if rem_start.is_some() {
+                                format!("<atem:function_calls>{buf}</atem:function_calls>")
+                            } else { format!("<atem:function_calls>{buf}") }));
                         }
                         self.mode = ParseMode::Text;
                         if !rem.is_empty() { owned = rem; cursor = 0; continue; }
@@ -2750,7 +3011,8 @@ fn model_card_json(state: &SharedState, id: &str) -> Value {
         TemplateKind::Qwen4
             | TemplateKind::Mistral
             | TemplateKind::Inkling2
-        );
+            | TemplateKind::MuseGlimmer
+    );
     build_model_card_with_vision(
         id,
         state.created_unix,
@@ -5440,5 +5702,47 @@ mod tests {
         assert_eq!(calls[0].arguments_json, r#"{"path":"a.rs"}"#);
         assert_eq!(calls[1].arguments_json, r#"{"path":"b.rs"}"#);
 
+        // 4. Muse-Glimmer ATEM streaming parser: first-turn ` to=self<|message|>` + `<atem:function_calls>` + `to=user`
+        let mut asp = StreamParser::new("mg".into(), Vec::new(), Some("<|message|>"), true);
+        let mut achunks = Vec::new();
+        let atem = concat!(
+            " to=self<|message|>Plan tool call.<|eom|>",
+            "<|start|>assistant to=fs.read<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"fs.read\">\n",
+            "<atem:parameter name=\"path\">Cargo.toml</atem:parameter>\n",
+            "<atem:parameter name=\"opts\">{\"raw\":true}</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eom|>",
+            "<|start|>assistant to=user<|message|>Done!<|eot|>"
+        );
+        for piece in atem.as_bytes().chunks(9) {
+            asp.pending_text.push_str(std::str::from_utf8(piece).unwrap());
+            let _ = asp.drain(false, &mut achunks);
+        }
+        let _ = asp.drain(true, &mut achunks);
+
+        let mut athink = String::new();
+        let mut atext = String::new();
+        let mut acalls = Vec::new();
+        for ch in achunks {
+            match ch {
+                OutputChunk::Thinking(s) => athink.push_str(&s),
+                OutputChunk::Text(s) => atext.push_str(&s),
+                OutputChunk::ToolCall(c) => acalls.push(c),
+            }
+        }
+        assert_eq!(athink, "Plan tool call.");
+        assert_eq!(atext, "Done!");
+        assert_eq!(acalls.len(), 1);
+        assert_eq!(acalls[0].name, "fs.read");
+        let parsed_args: Value = serde_json::from_str(&acalls[0].arguments_json).unwrap();
+        assert_eq!(parsed_args["path"], json!("Cargo.toml"));
+        assert_eq!(parsed_args["opts"], json!({"raw": true}));
+
+        let recips = render_atem_valid_recipients(&[ToolSpec {
+            name: "fs.read".into(),
+            description: "Read".into(),
+            parameters: json!({}),
+        }]);
+        assert_eq!(recips, "# Valid recipients: \"self\", \"fs.*\", \"user\".");
     }
 }

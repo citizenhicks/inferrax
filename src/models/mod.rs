@@ -6,6 +6,7 @@
 //! 2. Registering its `model_type` string(s) in [`open_model`] below.
 
 pub(crate) mod inkling2;
+pub(crate) mod muse_glimmer;
 
 use crate::Checkpoint;
 use crate::backend::{
@@ -45,6 +46,9 @@ pub(crate) fn open_model(kind: &str, checkpoint: &Checkpoint) -> Result<Option<B
     match kind {
         "inkling2_loop_text" | "inkling2_loop" | "inkling2_text" | "inkling2" => {
             Ok(Some(Box::new(inkling2::Inkling2::new(checkpoint)?)))
+        }
+        "muse_glimmer_text" | "muse_glimmer" => {
+            Ok(Some(Box::new(muse_glimmer::MuseGlimmer::new(checkpoint)?)))
         }
         _ => Ok(None),
     }

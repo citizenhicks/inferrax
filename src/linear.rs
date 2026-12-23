@@ -486,7 +486,7 @@ impl Linear {
             include_str!("../native/resident_moe.metal"), "\n", include_str!("../native/quant.metal"), "\n",
             include_str!("../native/dflash2.metal"), "\n", include_str!("../native/prefill.metal"), "\n",
             include_str!("../native/mistral5.metal"), "\n", include_str!("../native/qwen35.metal"), "\n",
-            "\0");
+            include_str!("../native/primitives.metal"), "\0");
         let mut error = [0_u8; 4096];
         // SAFETY: the source is NUL-terminated and the error buffer is writable.
         let handle = unsafe {

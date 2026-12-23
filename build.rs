@@ -19,6 +19,8 @@ fn main() {
     println!("cargo::rerun-if-changed=native/prefill.inc");
     println!("cargo::rerun-if-changed=native/mistral5.inc");
     println!("cargo::rerun-if-changed=native/qwen35.inc");
+    println!("cargo::rerun-if-changed=native/primitives.inc");
+    println!("cargo::rerun-if-changed=native/primitives.metal");
     println!("cargo::rerun-if-changed=native/vision.metal");
     ar.arg("rcs").arg(out.join("libemlx_metal.a"));
     for name in ["moe", "linear", "vision"] {

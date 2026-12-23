@@ -1,6 +1,7 @@
 use crate::{
     Checkpoint,
     mistral5::{Mistral5, Mistral5PromptSnap},
+    models::{ModelBackend, PluginPromptSnap, open_model},
     qwen4::{Qwen4, Qwen4PromptSnap},
     qwen35::{Qwen35, Qwen35PromptSnap},
     vision::PromptMultimodal,
@@ -8,6 +9,7 @@ use crate::{
 use std::sync::Arc;
 
 pub(crate) enum PromptSnapshot {
+    Plugin(PluginPromptSnap),
     Mistral5(Mistral5PromptSnap),
     Qwen4(Qwen4PromptSnap),
     Qwen35(Qwen35PromptSnap),
@@ -16,6 +18,7 @@ pub(crate) enum PromptSnapshot {
 impl PromptSnapshot {
     pub(crate) fn pos(&self) -> usize {
         match self {
+            Self::Plugin(s) => s.pos,
             Self::Mistral5(s) => s.pos,
             Self::Qwen4(s) => s.pos,
             Self::Qwen35(s) => s.pos,
@@ -53,6 +56,7 @@ pub fn greedy_token(logits: &[f32]) -> Result<u32, String> {
 }
 
 enum State {
+    Plugin(Box<dyn ModelBackend>),
     Qwen35(Qwen35),
     Qwen4(Qwen4),
     Mistral5(Mistral5),
@@ -79,7 +83,10 @@ impl Checkpoint {
     pub fn decoder_with_max_model_len(&self, max_model_len: Option<usize>) -> Result<Decoder<'_>, String> {
         let cfg = self.text();
         let kind = cfg["model_type"].as_str().ok_or("missing text model_type")?;
-        let model_max = match cfg.get("max_position_embeddings") {
+        let model_max = match cfg
+            .get("max_position_embeddings")
+            .or_else(|| cfg.get("model_max_length"))
+        {
             Some(value) => value.as_u64().filter(|&n| n > 0)
                 .ok_or("invalid max_position_embeddings")? as usize,
             None => usize::MAX,
@@ -89,7 +96,11 @@ impl Checkpoint {
                 return Err(format!("max_model_len {req} must be between 1 and {model_max}"));
             }
         }
-        let vocab = cfg["vocab_size"].as_u64().filter(|n| (1..=4_194_304).contains(n))
+        let vocab = cfg
+            .get("unpadded_vocab_size")
+            .or_else(|| cfg.get("vocab_size"))
+            .and_then(|v| v.as_u64())
+            .filter(|n| (1..=4_194_304).contains(n))
             .ok_or("invalid vocab_size")? as usize;
         let mut state = match kind {
             "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "qwen3_next" => {
@@ -97,9 +108,13 @@ impl Checkpoint {
             }
             "qwen4_moe_text" => State::Qwen4(Qwen4::new(self)?),
             "mistral_large5" => State::Mistral5(Mistral5::new(self)?),
-            _ => return Err(format!("unsupported text model_type: {kind}")),
+            other => match open_model(other, self)? {
+                Some(backend) => State::Plugin(backend),
+                None => return Err(format!("unsupported text model_type: {other}")),
+            },
         };
         let limit = match &mut state {
+            State::Plugin(b) => b.context_limit(model_max, max_model_len)?,
             State::Qwen35(_) => max_model_len.unwrap_or(model_max),
             State::Qwen4(s) => {
                 if let Some(req) = max_model_len {
@@ -148,6 +163,7 @@ impl Decoder<'_> {
             return None;
         }
         match &mut self.state {
+            State::Plugin(b) => b.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Plugin),
             State::Mistral5(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Mistral5),
             State::Qwen4(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen4),
             State::Qwen35(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen35),
@@ -157,6 +173,7 @@ impl Decoder<'_> {
     /// Rewind this decoder to a previously captured prompt-boundary snapshot.
     pub(crate) fn restore_prompt_snapshot(&mut self, snap: &PromptSnapshot) -> bool {
         let ok = match (&mut self.state, snap) {
+            (State::Plugin(b), PromptSnapshot::Plugin(ps)) => b.restore_prompt_snapshot(self.checkpoint, ps),
             (State::Mistral5(s), PromptSnapshot::Mistral5(ms)) => s.restore_prompt_snapshot(self.checkpoint, ms),
             (State::Qwen4(s), PromptSnapshot::Qwen4(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
             (State::Qwen35(s), PromptSnapshot::Qwen35(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
@@ -176,6 +193,19 @@ impl Decoder<'_> {
 
     /// Append a nonempty prompt, projecting only its last state to vocabulary logits.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if matches!(self.state, State::Plugin(_)) {
+            let end = self.begin_chunk(tokens)?;
+            let start = end - tokens.len();
+            if let State::Plugin(b) = &mut self.state {
+                if let Some(logits) = b.forward_logits(self.checkpoint, tokens, start)? {
+                    return self.finish_projection(end, logits);
+                }
+                let (hidden, _) = b.forward_chunk(self.checkpoint, tokens, start, false)?;
+                let mut logits = self.checkpoint.linear(b.head_base(), &hidden)?;
+                b.postprocess_logits(&mut logits);
+                return self.finish_projection(end, logits);
+            }
+        }
         let (end, hidden) = self.forward_chunk(tokens)?;
         let logits = self.checkpoint.linear(self.head(), &hidden)?;
         self.finish_projection(end, logits)
@@ -187,8 +217,16 @@ impl Decoder<'_> {
         let (end, hidden, _, pre_tok) = self.forward_chunk_capturing(tokens, None, true)?;
         let token = match pre_tok {
             Some(tok) => tok,
-            None => self.checkpoint.greedy_head(self.head(), self.vocab, &[&hidden])?
-                .pop().ok_or("missing greedy head output")?,
+            None => {
+                if let State::Plugin(b) = &self.state {
+                    let mut logits = self.checkpoint.linear(self.head(), &hidden)?;
+                    b.postprocess_logits(&mut logits);
+                    greedy_token(&logits)?
+                } else {
+                    self.checkpoint.greedy_head(self.head(), self.vocab, &[&hidden])?
+                        .pop().ok_or("missing greedy head output")?
+                }
+            }
         };
         self.finish_advance(end);
         Ok(token)
@@ -367,6 +405,7 @@ impl Decoder<'_> {
 
     pub(crate) fn head(&self) -> &str {
         match &self.state {
+            State::Plugin(b) => b.head_base(),
             State::Qwen35(s) => s.head.as_str(),
             State::Qwen4(s) => s.head,
             State::Mistral5(_) => "language_model.lm_head",
@@ -399,6 +438,7 @@ impl Decoder<'_> {
         }
         let end = pos.checked_add(tokens.len()).ok_or("context length overflow")?;
         match &self.state {
+            State::Plugin(b) => b.check_position(end - 1)?,
             State::Qwen35(_) => (),
             State::Qwen4(s) => s.check_position(end - 1)?,
             State::Mistral5(s) => s.check_position(end - 1)?,
@@ -434,6 +474,10 @@ impl Decoder<'_> {
         }
         let end = self.begin_chunk(tokens)?;
         let start = end - tokens.len();
+        if let State::Plugin(b) = &mut self.state {
+            let (hidden, pre_tok) = b.forward_chunk(self.checkpoint, tokens, start, emit_greedy)?;
+            return Ok((end, hidden, Vec::new(), pre_tok));
+        }
         if let State::Mistral5(s) = &mut self.state {
             let (hidden, pre_tok) = s.forward_chunk(self.checkpoint, tokens, start, emit_greedy)?;
             return Ok((end, hidden, Vec::new(), pre_tok));

@@ -124,6 +124,7 @@ static void report(char *error, size_t capacity, NSString *message) {
     id mtl4;
     id m5;
     id q35;
+    id prim;
     id prefill_arena;
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *quant_psos;
     uint32_t act_quant; // 0=Off, 1=Auto, 2=Int8, 3=Fp8, 4=MxFp4
@@ -157,6 +158,7 @@ static void report(char *error, size_t capacity, NSString *message) {
     mtl4_untrack_buffer(quant_scratch);
     mtl4_untrack_buffer(qsa_scores);
     mtl4_untrack_buffer(qsa_sel_blocks);
+    prim = nil;
     q35 = nil;
     m5 = nil;
     mtl4 = nil;
@@ -1660,3 +1662,4 @@ void emlx_memory_stats(void *handle, uint64_t *phys_cur, uint64_t *phys_peak,
 #include "prefill.inc"
 #include "mistral5.inc"
 #include "qwen35.inc"
+#include "primitives.inc"

@@ -1891,6 +1891,112 @@ impl Checkpoint {
         self.gpu()?.apply_many(&projs)
     }
 
+    /// Return the hardware-agnostic [`ComputeBackend`] for this checkpoint.
+    ///
+    /// On Apple Silicon macOS this wraps the shared Metal queue; future CUDA,
+    /// ROCm, or CPU backends plug into this exact seam with zero model changes.
+    pub(crate) fn compute_backend(&self) -> Result<Box<dyn crate::backend::ComputeBackend + '_>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Box::new(crate::backend::metal::MetalBackend::new(self.gpu()?)))
+        }
+    }
+
+    /// Resolve a resident GPU [`WeightRef`] for an exact tensor name (loading/quantizing
+    /// it into the shared GPU cache when `shared_budget > 0`). Returns `Ok(None)` if the
+    /// weight is not resident or uses a dtype unsupported by `PrimOp::Linear`.
+    pub(crate) fn packed_weight_ref(
+        &self,
+        tensor_name: &str,
+    ) -> Result<Option<crate::backend::WeightRef>, String> {
+        let id = self
+            .entry_id(tensor_name)
+            .ok_or_else(|| format!("missing tensor {tensor_name}"))?;
+        let base = tensor_name.strip_suffix(".weight").unwrap_or(tensor_name);
+        let m = self.projection_matrix_by_id(id, base)?;
+        let Some(packed) = m.packed else {
+            return Ok(None);
+        };
+        let (format, tensor_scale) = if let Some((fmt, ts)) = m.quant {
+            (fmt, ts)
+        } else if m.affine.is_none() && m.dtype == Dtype::BF16 {
+            (QuantFormat::Bf16, 1.0)
+        } else if m.affine.is_none() && m.dtype == Dtype::F16 {
+            (QuantFormat::Fp16, 1.0)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(crate::backend::WeightRef {
+            raw_handle: packed.handle.as_ptr() as usize,
+            offset: packed.offset,
+            rows: m.rows,
+            cols: m.width,
+            format,
+            tensor_scale,
+        }))
+    }
+
+    /// True when the slab-backed expert cache is active for single-CB indirect MoE.
+    pub(crate) fn has_slab_expert_cache(&self) -> bool {
+        self.experts
+            .as_ref()
+            .is_some_and(|c| c.borrow().slab_enabled() && c.borrow().budget() >= (64 << 20))
+    }
+
+    /// Current cache generations for `(w13_key, w2_key)` so models only refresh GPU
+    /// resident expert address tables when an expert is loaded or evicted.
+    pub(crate) fn expert_key_generations(&self, w13_key: &str, w2_key: &str) -> Option<(u64, u64)> {
+        let cache = self.experts.as_ref()?.borrow();
+        Some((cache.key_generation(w13_key), cache.key_generation(w2_key)))
+    }
+
+    /// Populate `dst` (`len == w13.num_experts`) with live device addresses of resident
+    /// `(w13, w2)` slab slices. Missing experts receive `addr = 0`.
+    pub(crate) fn fill_expert_slots(
+        &self,
+        w13: &StackedExpertSpec,
+        w2: &StackedExpertSpec,
+        dst: &mut [crate::backend::PrimExpertSlot],
+    ) -> bool {
+        let Some(cache_cell) = &self.experts else {
+            return false;
+        };
+        let cache = cache_cell.borrow();
+        if !cache.slab_enabled() || dst.len() < w13.num_experts {
+            return false;
+        }
+        let a13 = cache.ready_addrs(&w13.weight_key);
+        let a2 = cache.ready_addrs(&w2.weight_key);
+        let sc13 = w13.data_bytes as u32;
+        let sc2 = w2.data_bytes as u32;
+        for e in 0..w13.num_experts {
+            let addr13 = a13.map_or(0, |t| t[e].0);
+            let addr2 = a2.map_or(0, |t| t[e].0);
+            dst[e] = crate::backend::PrimExpertSlot {
+                w13_addr: addr13,
+                w2_addr: addr2,
+                w13_tscale: w13.expert_scales[e],
+                w2_tscale: w2.expert_scales[e],
+                w13_sc_off: sc13,
+                w2_sc_off: sc2,
+            };
+        }
+        true
+    }
+
+    /// Active slab handles backing `ExpertCache` (for `ComputeBackend::exec`).
+    pub(crate) fn expert_slab_refs(&self) -> Vec<crate::backend::SlabRef> {
+        let Some(cache_cell) = &self.experts else {
+            return Vec::new();
+        };
+        let cache = cache_cell.borrow();
+        cache
+            .slab_handles()
+            .iter()
+            .map(|&p| crate::backend::SlabRef { raw_handle: p as usize })
+            .collect()
+    }
+
     /// Concurrently schedule and resolve all missed `(layer_idx, expert_id)` pairs
     /// into `ExpertCache` slabs so the next replay sees 100% resident GPU addresses.
     pub(crate) fn resolve_stacked_expert_misses(

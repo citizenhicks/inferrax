@@ -5,6 +5,8 @@
 //!    composed from [`crate::backend::ComputeBackend`] + [`crate::primitives`].
 //! 2. Registering its `model_type` string(s) in [`open_model`] below.
 
+pub(crate) mod inkling2;
+
 use crate::Checkpoint;
 use crate::backend::{
     BufRef, ComputeBackend, DeviceBuf, OpStream, StateSnapshot, WeightRef, reduce_greedy_tiles,
@@ -39,8 +41,13 @@ pub(crate) trait ModelBackend {
     fn restore_prompt_snapshot(&mut self, _c: &Checkpoint, _snap: &PluginPromptSnap) -> bool { false }
 }
 
-pub(crate) fn open_model(_kind: &str, _checkpoint: &Checkpoint) -> Result<Option<Box<dyn ModelBackend>>, String> {
-    Ok(None)
+pub(crate) fn open_model(kind: &str, checkpoint: &Checkpoint) -> Result<Option<Box<dyn ModelBackend>>, String> {
+    match kind {
+        "inkling2_loop_text" | "inkling2_loop" | "inkling2_text" | "inkling2" => {
+            Ok(Some(Box::new(inkling2::Inkling2::new(checkpoint)?)))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Compact JSON config reader shared across plug-in model parsers.

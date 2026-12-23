@@ -510,10 +510,13 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
 simt_fallback:
     if (force_mode == 2) return false;
     {
-        bool use_k4 = (rows <= 1024u && cols >= 1024u && (cols % 1024u) == 0u &&
+        bool use_k4 = (rows <= 1024u && cols >= 1024u && (cols % 128u) == 0u &&
                        inputs <= (rows <= 512u ? 8u : 4u));
+        bool q512_align = (fmt == QuantFmtFp16 || fmt == QuantFmtBf16)
+            ? ((cols % 256u) == 0u)
+            : ((cols % 512u) == 0u);
         bool use_q512 = (!use_k4 && rows >= 1024u && (rows % 4u) == 0u &&
-                         cols >= 512u && (cols % 512u) == 0u && inputs <= 8u);
+                         cols >= 512u && q512_align && inputs <= 8u);
         uint32_t m_tile = use_q512 ? (inputs >= 4u ? 4u : inputs)
                                    : (inputs >= 8u ? 8u : inputs);
         NSString *kname = nil;

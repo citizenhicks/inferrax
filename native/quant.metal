@@ -654,7 +654,8 @@ inline void quant_simt_quads512_impl(device const uchar *A,
         auto w1 = w0 + w8_stride;
         auto w2 = w1 + w8_stride;
         auto w3 = w2 + w8_stride;
-        for (uint col = 0u; col < K; col += 512u) {
+        uint col = 0u;
+        for (; col + 512u <= K; col += 512u) {
             uint wi = (col >> 3) + lane * 2u;
             ulong k_off = ulong(col) + ulong(lane) * 16ul;
             uint4 p0a = w0[wi], p0b = w0[wi + 1u];
@@ -681,6 +682,28 @@ inline void quant_simt_quads512_impl(device const uchar *A,
                                + dot(wb, quant_load_x_f4(A, ao + 4))
                                + dot(wc, quant_load_x_f4(A, ao + 8))
                                + dot(wd, quant_load_x_f4(A, ao + 12));
+                }
+            }
+        }
+        if (col + 256u <= K) {
+            uint wi = (col >> 3) + lane;
+            ulong k_off = ulong(col) + ulong(lane) * 8ul;
+            uint4 p0a = w0[wi], p1a = w1[wi], p2a = w2[wi], p3a = w3[wi];
+            uint4 pa[4] = {p0a, p1a, p2a, p3a};
+            #pragma clang loop unroll(full)
+            for (uint r = 0; r < 4; ++r) {
+                float4 wa, wb;
+                if constexpr (FMT == 0) {
+                    wa = float4(as_type<half4>(pa[r].xy));   wb = float4(as_type<half4>(pa[r].zw));
+                } else {
+                    wa = float4(as_type<bfloat4>(pa[r].xy)); wb = float4(as_type<bfloat4>(pa[r].zw));
+                }
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < QUANT_M_TILE; ++i) {
+                    uint mr = min(m0 + i, p.M - 1);
+                    ulong ao = ulong(mr) * K + k_off;
+                    acc[i][r] += dot(wa, quant_load_x_f4(A, ao))
+                               + dot(wb, quant_load_x_f4(A, ao + 4));
                 }
             }
         }

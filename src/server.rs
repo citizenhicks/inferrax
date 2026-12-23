@@ -2262,7 +2262,8 @@ enum HttpReadErr {
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(|_| HttpReadErr::Io)?);
+    // Borrow the socket directly without `try_clone()` (saves a `dup()` + `close()` syscall per request).
+    let mut reader = BufReader::new(&mut *stream);
     let mut req_line = String::new();
     let n = reader.read_line(&mut req_line).map_err(|_| HttpReadErr::Io)?;
     if n == 0 {
@@ -2324,8 +2325,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
     }
 
     if expect_continue {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = stream.flush();
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.get_mut().flush();
     }
 
     let mut body = Vec::new();
@@ -2372,18 +2373,22 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
 
 fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
     let payload = body.to_string();
-    let header = format!(
+    // Coalesce status/headers + JSON body into 1 write syscall (avoids split TCP segments under TCP_NODELAY).
+    let mut buf = String::with_capacity(224 + payload.len());
+    use std::fmt::Write as _;
+    let _ = write!(
+        buf,
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Headers: *\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Connection: close\r\n\r\n",
+         Connection: close\r\n\r\n\
+         {payload}",
         payload.len()
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(payload.as_bytes());
+    let _ = stream.write_all(buf.as_bytes());
     let _ = stream.flush();
 }
 
@@ -2413,18 +2418,24 @@ fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
 }
 
 fn write_sse_data(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
-    stream.write_all(b"data: ")?;
-    stream.write_all(data.as_bytes())?;
-    stream.write_all(b"\n\n")?;
+    // Coalesce into 1 syscall so TCP_NODELAY emits a single TCP frame per streamed token.
+    let mut frame = Vec::with_capacity(8 + data.len());
+    frame.extend_from_slice(b"data: ");
+    frame.extend_from_slice(data.as_bytes());
+    frame.extend_from_slice(b"\n\n");
+    stream.write_all(&frame)?;
     stream.flush()
 }
 
 fn write_anthropic_sse(stream: &mut TcpStream, event: &str, data: &Value) -> std::io::Result<()> {
-    stream.write_all(b"event: ")?;
-    stream.write_all(event.as_bytes())?;
-    stream.write_all(b"\ndata: ")?;
-    stream.write_all(data.to_string().as_bytes())?;
-    stream.write_all(b"\n\n")?;
+    let payload = data.to_string();
+    let mut frame = Vec::with_capacity(18 + event.len() + payload.len());
+    frame.extend_from_slice(b"event: ");
+    frame.extend_from_slice(event.as_bytes());
+    frame.extend_from_slice(b"\ndata: ");
+    frame.extend_from_slice(payload.as_bytes());
+    frame.extend_from_slice(b"\n\n");
+    stream.write_all(&frame)?;
     stream.flush()
 }
 

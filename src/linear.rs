@@ -196,6 +196,19 @@ pub(crate) struct Projection<'a> {
     pub affine: Option<Affine<'a>>,
 }
 
+/// Direct native-quantized (`NVFP4`, `MXFP8`, `MXFP4`, etc.) GPU projection job.
+///
+/// The backing `packed` buffer must contain the 256-byte-aligned `QuantFormat::layout(rows, x.len())`
+/// weights + scales at `packed.offset` (either a standalone `upload_quant_packed` buffer or an
+/// `ExpertCache` SLRU slab slice).
+pub(crate) struct QuantProjection<'a> {
+    pub x: &'a [f32],
+    pub packed: &'a Packed,
+    pub rows: usize,
+    pub format: crate::quant::QuantFormat,
+    pub tensor_scale: f32,
+}
+
 // Shared by the bridge and both kernels. Strides are in bytes per row.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -371,14 +384,14 @@ unsafe extern "C" {
     fn emlx_linear_batched_dispatches(handle: *mut c_void) -> u64;
     fn emlx_linear_destroy(handle: *mut c_void);
     fn emlx_linear_set_act_quant(handle: *mut c_void, mode: u32);
-    fn emlx_clone_buffers(handle: *mut c_void, bufs: *const *mut c_void, count: usize) -> *mut c_void;
-    fn emlx_restore_buffers(
+    pub(crate) fn emlx_clone_buffers(handle: *mut c_void, bufs: *const *mut c_void, count: usize) -> *mut c_void;
+    pub(crate) fn emlx_restore_buffers(
         handle: *mut c_void,
         snapshot: *mut c_void,
         dst_bufs: *const *mut c_void,
         count: usize,
     ) -> bool;
-    fn emlx_drop_snapshot(snapshot: *mut c_void);
+    pub(crate) fn emlx_drop_snapshot(snapshot: *mut c_void);
     fn emlx_memory_stats(
         handle: *mut c_void,
         phys_cur: *mut u64,
@@ -472,7 +485,8 @@ impl Linear {
             include_str!("../native/attention.metal"), "\n", include_str!("../native/hyper.metal"), "\n",
             include_str!("../native/resident_moe.metal"), "\n", include_str!("../native/quant.metal"), "\n",
             include_str!("../native/dflash2.metal"), "\n", include_str!("../native/prefill.metal"), "\n",
-            include_str!("../native/mistral5.metal"), "\n", include_str!("../native/qwen35.metal"), "\0");
+            include_str!("../native/mistral5.metal"), "\n", include_str!("../native/qwen35.metal"), "\n",
+            "\0");
         let mut error = [0_u8; 4096];
         // SAFETY: the source is NUL-terminated and the error buffer is writable.
         let handle = unsafe {
@@ -678,6 +692,99 @@ impl Linear {
     /// neither the producer nor the dependent input joins a shared grid.
     /// An input plus one row (including affine parameters and alignment) must
     /// fit the 32 MiB staging arena. Empty groups do not submit or wait.
+    /// Submit a batch of native-quantized (`NVFP4`, `MXFP8`, `MXFP4`, etc.) GPU projections
+    /// in a single Metal command submission, reading directly from standalone or SLRU slab buffers.
+    pub(crate) fn apply_quant_many(&self, jobs: &[QuantProjection<'_>]) -> Result<Vec<Vec<f32>>, String> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut native: Vec<NativeProjection> = Vec::new();
+        native
+            .try_reserve_exact(jobs.len())
+            .map_err(|e| e.to_string())?;
+        let mut outputs = Vec::new();
+        outputs
+            .try_reserve_exact(jobs.len())
+            .map_err(|e| e.to_string())?;
+
+        for (index, job) in jobs.iter().enumerate() {
+            let cols = job.x.len();
+            if cols == 0 || job.rows == 0 {
+                return Err(format!("quant projection {index}: empty shape [{}, {cols}]", job.rows));
+            }
+            if !all_finite(job.x) {
+                return Err(format!("quant projection {index}: input must be finite"));
+            }
+            if !job.tensor_scale.is_finite() || job.tensor_scale <= 0.0 {
+                return Err(format!(
+                    "quant projection {index}: invalid tensor_scale {}",
+                    job.tensor_scale
+                ));
+            }
+            let ql = job.format.layout(job.rows, cols)?;
+            if job.packed.bytes < ql.total_bytes {
+                return Err(format!(
+                    "quant projection {index}: buffer {} < required {} for {} [{}, {cols}]",
+                    job.packed.bytes,
+                    ql.total_bytes,
+                    job.format.name(),
+                    job.rows
+                ));
+            }
+            let layout = Layout {
+                cols: u32::try_from(cols).map_err(|_| "quant cols overflow")?,
+                bits: 0,
+                group: 0,
+                format: 0,
+                weight_stride: (ql.data_bytes / job.rows).max(1),
+                param_stride: 0,
+                silu_scale: 0.0,
+                lane_tile: 0,
+                quant_fmt: 1 + (job.format as u32),
+                tensor_scale: job.tensor_scale,
+            };
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(job.rows)
+                .map_err(|e| e.to_string())?;
+            output.resize(job.rows, 0.0);
+            native.push(NativeProjection {
+                layout,
+                rows: job.rows,
+                x: job.x.as_ptr(),
+                data: ptr::null(),
+                scales: ptr::null(),
+                biases: ptr::null(),
+                output: output.as_mut_ptr(),
+                packed: job.packed.handle.as_ptr(),
+                packed_offset: job.packed.offset,
+            });
+            outputs.push(output);
+        }
+
+        let mut error = [0_u8; 4096];
+        // SAFETY: Every layout, buffer length, and output slice was validated above;
+        // inputs and slab handles stay alive through synchronous completion.
+        let ok = unsafe {
+            emlx_linear_apply_many(
+                self.handle.as_ptr(),
+                native.as_ptr(),
+                native.len(),
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if !ok {
+            return Err(metal_error(&error));
+        }
+        for (index, out) in outputs.iter().enumerate() {
+            if !all_finite(out) {
+                return Err(format!("quant projection {index}: non-finite output"));
+            }
+        }
+        Ok(outputs)
+    }
+
     pub(crate) fn apply_many(&self, jobs: &[Projection<'_>]) -> Result<Vec<Vec<f32>>, String> {
         self.apply_projections(jobs, false)
     }
@@ -712,17 +819,31 @@ impl Linear {
                     (width, producer.output.cast_const())
                 }
             };
-            let mut layout = Layout::checked(
-                cols, job.rows, job.dtype, job.data.len(), job.affine,
-            )
-            .map_err(|e| format!("projection {index}: {e}"))?;
-            if let Some((fmt, tensor_scale)) = job.packed.and_then(|p| p.quant) {
-                layout.quant_fmt = 1 + (fmt as u32);
-                layout.tensor_scale = tensor_scale;
-            } else if job.packed.is_some_and(|p| p.expanded_g64) {
-                layout.group = 64;
-                layout.param_stride *= 2;
-            }
+            let layout = if let Some((fmt, tensor_scale)) = job.packed.and_then(|p| p.quant) {
+                let ql = fmt.layout(job.rows, cols)?;
+                Layout {
+                    cols: u32::try_from(cols).map_err(|_| "quant cols overflow")?,
+                    bits: 0,
+                    group: 0,
+                    format: 0,
+                    weight_stride: (ql.data_bytes / job.rows).max(1),
+                    param_stride: 0,
+                    silu_scale: 0.,
+                    lane_tile: 0,
+                    quant_fmt: 1 + (fmt as u32),
+                    tensor_scale,
+                }
+            } else {
+                let mut layout = Layout::checked(
+                    cols, job.rows, job.dtype, job.data.len(), job.affine,
+                )
+                .map_err(|e| format!("projection {index}: {e}"))?;
+                if job.packed.is_some_and(|p| p.expanded_g64) {
+                    layout.group = 64;
+                    layout.param_stride *= 2;
+                }
+                layout
+            };
             let mut output = Vec::new();
             output.try_reserve_exact(job.rows).map_err(|e| e.to_string())?;
             output.resize(job.rows, 0.);

@@ -6,9 +6,11 @@ use crate::backend::{
     ArenaLayout, BufRef, DeviceBuf, NormMode, OpStream, PRIM_FLAG_BF16_ROUND,
     PRIM_FLAG_HAS_RESIDUAL, PRIM_FLAG_RES_BF16_ROUND, VecOp, WeightRef,
 };
+use crate::lora::DenseLora;
 use crate::models::{
-    CPU_PREFILL_TILE, Cfg, DeviceKvPool, DeviceSnap, GPU_MAX_TILE, HeadReq, ModelBackend,
-    PluginPromptSnap, TileOut, emit_device_head, load_vec, read_device_head, run_device_tiles,
+    CPU_PREFILL_TILE, Cfg, DenseLoraGpu, DeviceKvPool, DeviceSnap, GPU_MAX_TILE, HeadReq,
+    LoraGpuPacker, ModelBackend, PluginPromptSnap, TileOut, apply_dense_lora_batch,
+    emit_dense_lora_group, emit_device_head, load_vec, read_device_head, run_device_tiles,
 };
 use crate::primitives::attention::{GqaCache, GqaConfig, KvSnapshot};
 use crate::primitives::norm::{
@@ -16,6 +18,7 @@ use crate::primitives::norm::{
     rms_norm_unweighted_in_place, rms_norm_weighted, sigmoid, silu, softcap,
 };
 use serde_json::Value;
+use std::rc::Rc;
 
 #[derive(Clone, Debug)]
 struct MuseGlimmerConfig {
@@ -76,26 +79,31 @@ struct MgLayer {
     rope_theta: f32,
     norms: [Vec<f32>; 4], // input, post_attn, pre_ff, post_ff
     keys: [String; 8],    // q, k, v, gate, o, mlp_gate, mlp_up, mlp_down
+    loras: [Option<DenseLora>; 8],
 }
 
 #[derive(Clone, Copy)]
 struct MgLayerGpu {
     norm_offs: [usize; 4],
     w: [WeightRef; 8],
+    loras: [Option<DenseLoraGpu>; 8],
 }
 
 struct MgDeviceState {
     aux_buf: DeviceBuf,
+    lora_buf: Option<Rc<DeviceBuf>>,
+    lora_tmp_slot_bytes: usize,
     final_norm_off: usize,
     arena: DeviceBuf,
     io_buf: DeviceBuf,
     off_h: usize, off_normed: usize, off_q: usize, off_k: usize, off_v: usize, off_gate: usize,
     off_attn_out: usize, off_o_out: usize, off_post: usize, off_mlp_g: usize, off_mlp_u: usize,
-    off_mlp_act: usize, off_mlp_d: usize, off_final_h: usize, off_logits: usize,
+    off_mlp_act: usize, off_mlp_d: usize, off_final_h: usize, off_logits: usize, off_lora_tmp: usize,
     io_x_in: usize, io_hidden_out: usize, io_greedy_tiles: usize, io_logits_out: usize,
     kv: DeviceKvPool,
     layers: Vec<MgLayerGpu>,
     lm_head: Option<WeightRef>,
+    head_lora: Option<DenseLoraGpu>,
     ops: OpStream,
 }
 
@@ -104,6 +112,7 @@ pub(crate) struct MuseGlimmer {
     embed_base: String,
     head_base: String,
     final_norm: Vec<f32>,
+    head_lora: Option<DenseLora>,
     layers: Vec<MgLayer>,
     kv_caches: Vec<GqaCache>,
     scores_scratch: Vec<f32>,
@@ -123,9 +132,12 @@ impl MuseGlimmer {
             .ok_or("muse_glimmer: missing lm_head.weight")?.to_owned();
 
         let h = cfg.hidden_size;
+        let (q_dim, kv_dim, inter) = (cfg.num_heads * cfg.head_dim, cfg.num_kv_heads * cfg.head_dim, cfg.intermediate_size);
+        let proj_dims = [(q_dim, h), (kv_dim, h), (kv_dim, h), (q_dim, h), (h, q_dim), (inter, h), (inter, h), (h, inter)];
         let final_norm = load_vec(c, &format!("{prefix}.norm.weight"), h)?;
         let (kv_fp16, attn_scale) = (c.kv_fp16(), (cfg.head_dim as f32).sqrt().recip());
         let (mut layers, mut kv_caches) = (Vec::with_capacity(cfg.num_layers), Vec::with_capacity(cfg.num_layers));
+        let mut matched_loras = 0usize;
 
         for i in 0..cfg.num_layers {
             let lp = format!("{prefix}.layers.{i}");
@@ -139,15 +151,32 @@ impl MuseGlimmer {
                 "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.gate_proj",
                 "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj",
             ].map(|s| format!("{lp}.{s}.weight"));
-            layers.push(MgLayer { rope_theta: cfg.layer_rope_theta[i], norms, keys });
+            let mut loras: [Option<DenseLora>; 8] = std::array::from_fn(|_| None);
+            if let Some(adapter) = c.lora() {
+                for (p, (k, &(od, id))) in keys.iter().zip(&proj_dims).enumerate() {
+                    if let Some(d) = adapter.dense_for(k, od, id)? {
+                        loras[p] = Some(d.clone());
+                        matched_loras += 1;
+                    }
+                }
+            }
+            layers.push(MgLayer { rope_theta: cfg.layer_rope_theta[i], norms, keys, loras });
             kv_caches.push(GqaCache::new(GqaConfig::standard(
                 cfg.num_heads, cfg.num_kv_heads, cfg.head_dim,
                 cfg.is_sliding[i].then_some(cfg.sliding_window), attn_scale, kv_fp16,
             ))?);
         }
+        let head_lora = if let Some(adapter) = c.lora() {
+            let hl = adapter.dense_for(&format!("{head_base}.weight"), cfg.vocab_size, h)?.cloned();
+            if hl.is_some() { matched_loras += 1; }
+            if matched_loras == 0 {
+                return Err("muse_glimmer: lora adapter matched 0 linear projections".into());
+            }
+            hl
+        } else { None };
 
         Ok(Self {
-            embed_base: format!("{prefix}.embed_tokens"), head_base, cfg, final_norm, layers, kv_caches,
+            embed_base: format!("{prefix}.embed_tokens"), head_base, cfg, final_norm, head_lora, layers, kv_caches,
             scores_scratch: Vec::with_capacity(2048), rel_scratch: Vec::new(),
             device: None, device_attempted: false,
         })
@@ -185,11 +214,24 @@ impl MuseGlimmer {
             .map(|_| [aux_l.alloc_f32(h), aux_l.alloc_f32(h), aux_l.alloc_f32(h), aux_l.alloc_f32(h)]).collect();
         let mut aux_buf = backend.alloc_shared(aux_l.total_bytes())?;
         aux_buf.write_f32(final_norm_off, &self.final_norm)?;
+        let mut packer = LoraGpuPacker::new(c);
         let mut gpu_layers = Vec::with_capacity(self.cfg.num_layers);
         for ((l, no), w) in self.layers.iter().zip(norm_offs).zip(layer_w) {
             for (off, v) in no.iter().zip(&l.norms) { aux_buf.write_f32(*off, v)?; }
-            gpu_layers.push(MgLayerGpu { norm_offs: no, w });
+            let mut gloras = [None; 8];
+            if let Some(adapter) = c.lora() {
+                for (dst, src) in gloras.iter_mut().zip(&l.loras) {
+                    if let Some(d) = src { *dst = Some(packer.add_dense(adapter, d)?); }
+                }
+            }
+            gpu_layers.push(MgLayerGpu { norm_offs: no, w, loras: gloras });
         }
+        let head_lora = match (c.lora(), &self.head_lora) {
+            (Some(adapter), Some(hl)) => Some(packer.add_dense(adapter, hl)?),
+            _ => None,
+        };
+        let lora_tmp_slot_bytes = (GPU_MAX_TILE * packer.max_dense_rank.max(1) * 4 + 255) & !255;
+        let lora_buf = packer.finish(c, &*backend)?;
 
         let mut ar = ArenaLayout::default();
         let (off_h, off_normed) = (ar.alloc_f32(GPU_MAX_TILE * h), ar.alloc_f32(GPU_MAX_TILE * h));
@@ -198,6 +240,7 @@ impl MuseGlimmer {
         let (off_o_out, off_post) = (ar.alloc_f32(GPU_MAX_TILE * h), ar.alloc_f32(GPU_MAX_TILE * h));
         let (off_mlp_g, off_mlp_u, off_mlp_act) = (ar.alloc_f32(GPU_MAX_TILE * inter), ar.alloc_f32(GPU_MAX_TILE * inter), ar.alloc_f32(GPU_MAX_TILE * inter));
         let (off_mlp_d, off_final_h, off_logits) = (ar.alloc_f32(GPU_MAX_TILE * h), ar.alloc_f32(h), ar.alloc_f32(vocab));
+        let off_lora_tmp = ar.alloc(if lora_buf.is_some() { 4 * lora_tmp_slot_bytes } else { 256 });
         let arena = backend.alloc_private(ar.total_bytes())?;
 
         let mut io = ArenaLayout::default();
@@ -212,11 +255,12 @@ impl MuseGlimmer {
         let kv = DeviceKvPool::new(&*backend, c.kv_fp16(), kv_specs)?;
 
         self.device = Some(MgDeviceState {
-            aux_buf, final_norm_off, arena, io_buf,
+            aux_buf, lora_buf, lora_tmp_slot_bytes, final_norm_off, arena, io_buf,
             off_h, off_normed, off_q, off_k, off_v, off_gate, off_attn_out, off_o_out, off_post,
-            off_mlp_g, off_mlp_u, off_mlp_act, off_mlp_d, off_final_h, off_logits,
-            io_x_in, io_hidden_out, io_greedy_tiles, io_logits_out, kv, layers: gpu_layers, lm_head,
-            ops: OpStream::with_capacity(self.cfg.num_layers * 24 + 16),
+            off_mlp_g, off_mlp_u, off_mlp_act, off_mlp_d, off_final_h, off_logits, off_lora_tmp,
+            io_x_in, io_hidden_out, io_greedy_tiles, io_logits_out, kv, layers: gpu_layers,
+            lm_head, head_lora,
+            ops: OpStream::with_capacity(self.cfg.num_layers * 32 + 16),
         });
         Ok(true)
     }
@@ -236,9 +280,11 @@ impl MuseGlimmer {
             dev.io_buf.write_f32(dev.io_x_in + t * h * 4, &emb)?;
         }
 
-        const ARENA: u16 = 0; const IO: u16 = 1; const AUX: u16 = 2; const KV0: u16 = 3;
+        const ARENA: u16 = 0; const IO: u16 = 1; const AUX: u16 = 2; const LORA: u16 = 3; const KV0: u16 = 4;
         let a = |off| BufRef::new(ARENA, off);
         let aux = |off| BufRef::new(AUX, off);
+        let lora_tmp = a(dev.off_lora_tmp);
+        let tmp_slot = dev.lora_tmp_slot_bytes;
         let ops = &mut dev.ops;
         ops.clear();
         ops.vec(m * h, VecOp::Copy, 0, BufRef::new(IO, dev.io_x_in), BufRef::NONE, a(dev.off_h));
@@ -254,6 +300,12 @@ impl MuseGlimmer {
                 ops.linear(m, a(dev.off_normed), a(dst), w);
             }
             ops.barrier();
+            emit_dense_lora_group(ops, m, LORA, lora_tmp, tmp_slot, &[
+                (a(dev.off_normed), a(dev.off_q), gl.loras[0]),
+                (a(dev.off_normed), a(dev.off_k), gl.loras[1]),
+                (a(dev.off_normed), a(dev.off_v), gl.loras[2]),
+                (a(dev.off_normed), a(dev.off_gate), gl.loras[3]),
+            ]);
 
             let qk_flags = if theta > 0.0 { 0 } else { PRIM_FLAG_BF16_ROUND };
             ops.rms_norm_ex(m * self.cfg.num_heads, self.cfg.head_dim, self.cfg.num_heads, NormMode::Unweighted, qk_flags, self.cfg.rms_eps, self.cfg.qk_scale_factor, a(dev.off_q), BufRef::NONE, BufRef::NONE, a(dev.off_q), BufRef::NONE);
@@ -272,6 +324,7 @@ impl MuseGlimmer {
 
             ops.linear(m, a(dev.off_attn_out), a(dev.off_o_out), gl.w[4]);
             ops.barrier();
+            emit_dense_lora_group(ops, m, LORA, lora_tmp, tmp_slot, &[(a(dev.off_attn_out), a(dev.off_o_out), gl.loras[4])]);
             ops.rms_norm(m, h, NormMode::UnitOffset, PRIM_FLAG_BF16_ROUND, self.cfg.post_norm_eps, a(dev.off_o_out), aux(gl.norm_offs[1]), a(dev.off_post));
             ops.barrier();
             ops.rms_norm_ex(m, h, 1, NormMode::UnitOffset, PRIM_FLAG_HAS_RESIDUAL | PRIM_FLAG_RES_BF16_ROUND | PRIM_FLAG_BF16_ROUND, self.cfg.rms_eps, 1.0, a(dev.off_h), a(dev.off_post), aux(gl.norm_offs[2]), a(dev.off_normed), a(dev.off_h));
@@ -280,10 +333,15 @@ impl MuseGlimmer {
             ops.linear(m, a(dev.off_normed), a(dev.off_mlp_g), gl.w[5]);
             ops.linear(m, a(dev.off_normed), a(dev.off_mlp_u), gl.w[6]);
             ops.barrier();
+            emit_dense_lora_group(ops, m, LORA, lora_tmp, tmp_slot, &[
+                (a(dev.off_normed), a(dev.off_mlp_g), gl.loras[5]),
+                (a(dev.off_normed), a(dev.off_mlp_u), gl.loras[6]),
+            ]);
             ops.vec(m * inter, VecOp::SiLuMul, PRIM_FLAG_BF16_ROUND, a(dev.off_mlp_g), a(dev.off_mlp_u), a(dev.off_mlp_act));
             ops.barrier();
             ops.linear(m, a(dev.off_mlp_act), a(dev.off_mlp_d), gl.w[7]);
             ops.barrier();
+            emit_dense_lora_group(ops, m, LORA, lora_tmp, tmp_slot, &[(a(dev.off_mlp_act), a(dev.off_mlp_d), gl.loras[7])]);
             ops.rms_norm(m, h, NormMode::UnitOffset, PRIM_FLAG_BF16_ROUND, self.cfg.post_norm_eps, a(dev.off_mlp_d), aux(gl.norm_offs[3]), a(dev.off_post));
             ops.barrier();
             ops.vec(m * h, VecOp::Add, PRIM_FLAG_BF16_ROUND, a(dev.off_h), a(dev.off_post), a(dev.off_h));
@@ -294,11 +352,12 @@ impl MuseGlimmer {
         let final_out = if run_head { a(dev.off_final_h) } else { BufRef::new(IO, dev.io_hidden_out) };
         ops.rms_norm(1, h, NormMode::Weighted, PRIM_FLAG_BF16_ROUND, self.cfg.rms_eps, a(dev.off_h + (m - 1) * h * 4), aux(dev.final_norm_off), final_out);
         if let (true, Some(hw)) = (run_head, dev.lm_head) {
-            emit_device_head(ops, req, hw, self.cfg.vocab_size, self.cfg.output_multiplier, self.cfg.final_logit_softcapping, a(dev.off_final_h), a(dev.off_logits), BufRef::new(IO, dev.io_logits_out), BufRef::new(IO, dev.io_greedy_tiles));
+            emit_device_head(ops, req, hw, dev.head_lora.map(|hl| (hl, LORA, lora_tmp)), self.cfg.vocab_size, self.cfg.output_multiplier, self.cfg.final_logit_softcapping, a(dev.off_final_h), a(dev.off_logits), BufRef::new(IO, dev.io_logits_out), BufRef::new(IO, dev.io_greedy_tiles));
         }
 
-        let mut bufs: Vec<&DeviceBuf> = Vec::with_capacity(3 + dev.kv.bufs.len());
-        bufs.extend([&dev.arena, &dev.io_buf, &dev.aux_buf]);
+        let lora_ref: &DeviceBuf = dev.lora_buf.as_deref().unwrap_or(&dev.aux_buf);
+        let mut bufs: Vec<&DeviceBuf> = Vec::with_capacity(4 + dev.kv.bufs.len());
+        bufs.extend([&dev.arena, &dev.io_buf, &dev.aux_buf, lora_ref]);
         bufs.extend(dev.kv.bufs.iter());
         backend.exec(&bufs, &[], BufRef::NONE, dev.ops.as_slice())?;
         read_device_head(&dev.io_buf, req, run_head, self.cfg.vocab_size, h, (dev.io_hidden_out, dev.io_logits_out, dev.io_greedy_tiles))
@@ -323,6 +382,9 @@ impl MuseGlimmer {
             }
             let jobs: Vec<(&str, &[f32])> = (0..4).flat_map(|p| normed.iter().map(move |x| (layer.keys[p].as_str(), x.as_slice()))).collect();
             let mut projs = c.project_exact_many(&jobs)?;
+            for p in 0..4 {
+                apply_dense_lora_batch(c, &layer.loras[p], &normed, &mut projs[p * m..(p + 1) * m])?;
+            }
             let mut gated = Vec::with_capacity(m);
             for t in 0..m {
                 let (pos, mut q, mut k, v, g) = (
@@ -347,7 +409,9 @@ impl MuseGlimmer {
             }
 
             let o_jobs: Vec<(&str, &[f32])> = gated.iter().map(|g| (layer.keys[4].as_str(), g.as_slice())).collect();
-            for (t, o_out) in c.project_exact_many(&o_jobs)?.iter().enumerate() {
+            let mut o_outs = c.project_exact_many(&o_jobs)?;
+            apply_dense_lora_batch(c, &layer.loras[4], &gated, &mut o_outs)?;
+            for (t, o_out) in o_outs.iter().enumerate() {
                 rms_norm_unit_offset(o_out, &layer.norms[1], self.cfg.post_norm_eps, &mut post_buf)?;
                 bf16_round_in_place(&mut post_buf);
                 for (d, &a) in hiddens[t].iter_mut().zip(&post_buf) { *d += a; }
@@ -356,14 +420,18 @@ impl MuseGlimmer {
                 bf16_round_in_place(&mut normed[t]);
             }
             let ff_jobs: Vec<(&str, &[f32])> = [5, 6].into_iter().flat_map(|p| normed.iter().map(move |x| (layer.keys[p].as_str(), x.as_slice()))).collect();
-            let ff = c.project_exact_many(&ff_jobs)?;
+            let mut ff = c.project_exact_many(&ff_jobs)?;
+            apply_dense_lora_batch(c, &layer.loras[5], &normed, &mut ff[..m])?;
+            apply_dense_lora_batch(c, &layer.loras[6], &normed, &mut ff[m..2 * m])?;
             let acts: Vec<Vec<f32>> = (0..m).map(|t| {
                 let mut act: Vec<f32> = ff[t].iter().zip(&ff[m + t]).map(|(&g, &u)| silu(g) * u).collect();
                 bf16_round_in_place(&mut act);
                 act
             }).collect();
             let d_jobs: Vec<(&str, &[f32])> = acts.iter().map(|a| (layer.keys[7].as_str(), a.as_slice())).collect();
-            for (t, d_out) in c.project_exact_many(&d_jobs)?.iter().enumerate() {
+            let mut d_outs = c.project_exact_many(&d_jobs)?;
+            apply_dense_lora_batch(c, &layer.loras[7], &acts, &mut d_outs)?;
+            for (t, d_out) in d_outs.iter().enumerate() {
                 rms_norm_unit_offset(d_out, &layer.norms[3], self.cfg.post_norm_eps, &mut post_buf)?;
                 bf16_round_in_place(&mut post_buf);
                 for (d, &f) in hiddens[t].iter_mut().zip(&post_buf) { *d += f; }
@@ -404,6 +472,14 @@ impl ModelBackend for MuseGlimmer {
             TileOut::Logits(v) => Ok(Some(v)),
             _ => Ok(None),
         }
+    }
+
+    fn apply_head_lora(&self, c: &Checkpoint, hidden: &[f32], logits: &mut [f32]) -> Result<(), String> {
+        if let (Some(lora), Some(d)) = (c.lora(), &self.head_lora) {
+            let n = d.out_dim.min(logits.len());
+            lora.apply_dense_cpu(d, hidden, &mut logits[..n])?;
+        }
+        Ok(())
     }
 
     fn postprocess_logits(&self, logits: &mut Vec<f32>) {

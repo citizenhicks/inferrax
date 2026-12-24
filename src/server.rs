@@ -51,6 +51,7 @@ pub struct ServerConfig {
     pub max_model_len: Option<usize>,
     pub token_budget: usize,
     pub lookahead: usize,
+    pub lora_dir: Option<PathBuf>,
     pub draft_dir: Option<PathBuf>,
     pub draft_format: QuantFormat,
     /// `None` enables adaptive Dinkelbach throughput sizing; `Some(v)` uses fixed cumulative clip.
@@ -142,6 +143,7 @@ impl ServerConfig {
             max_model_len: None,
             token_budget: 24576,
             lookahead: 0,
+            lora_dir: None,
             draft_dir: None,
             draft_format: QuantFormat::MxFp4,
             draft_clip: None,
@@ -2176,6 +2178,7 @@ struct SharedState {
     created_unix: u64,
     draft_active: bool,
     spec_format: Option<String>,
+    lora_meta: Option<(usize, usize, usize)>,
     max_model_len: usize,
     vision_config: Option<VisionConfig>,
 }
@@ -2305,8 +2308,8 @@ impl Server {
             .set_nonblocking(true)
             .map_err(|e| format!("failed to configure listener: {e}"))?;
 
-        let (init_tx, init_rx) =
-            mpsc::sync_channel::<Result<(ChatTokenizer, bool, Option<String>, usize, Option<VisionConfig>), String>>(1);
+        type InitPayload = (ChatTokenizer, bool, Option<String>, Option<(usize, usize, usize)>, usize, Option<VisionConfig>);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<InitPayload, String>>(1);
         let shared_queue = Arc::new(EngineQueue::new());
         let shared_stats = Arc::new(Mutex::new(LiveStats::default()));
         let shared_tokens = Arc::new(AtomicU64::new(0));
@@ -2322,6 +2325,10 @@ impl Server {
                 // SAFETY: caller upholds checkpoint immutability contract.
                 let init = (|| -> Result<(Checkpoint, Option<DFlash2>, ChatTokenizer), String> {
                     let mut model = unsafe { Checkpoint::open(&cfg_for_thread.model_dir) }?;
+                    if let Some(ldir) = &cfg_for_thread.lora_dir {
+                        // SAFETY: caller upholds immutability of local model & adapter directories.
+                        unsafe { model.load_lora(ldir)?; }
+                    }
                     let model_type = model
                         .text()
                         .get("model_type")
@@ -2494,7 +2501,8 @@ impl Server {
                             st.shared_cache_bytes = model.shared_cache_bytes();
                             st.memory = model.memory_stats();
                         }
-                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, resolved_max_len, vision_cfg_public)));
+                        let lora_meta = model.lora().map(|l| (l.default_rank(), l.dense_count(), l.moe_count()));
+                        let _ = init_tx.send(Ok((chat_tok, has_draft, spec_format, lora_meta, resolved_max_len, vision_cfg_public)));
                         s
                     }
                     Err(e) => {
@@ -2656,7 +2664,7 @@ impl Server {
             })
             .map_err(|e| format!("failed to spawn engine thread: {e}"))?;
 
-        let (tokenizer, draft_active, spec_format, max_model_len, vision_config) = init_rx
+        let (tokenizer, draft_active, spec_format, lora_meta, max_model_len, vision_config) = init_rx
             .recv()
             .map_err(|_| "engine thread exited during startup".to_owned())??;
 
@@ -2675,6 +2683,7 @@ impl Server {
             created_unix,
             draft_active,
             spec_format,
+            lora_meta,
             max_model_len,
             vision_config,
         });
@@ -2702,6 +2711,11 @@ impl Server {
 
     pub fn spec_format(&self) -> Option<&str> {
         self.shared.spec_format.as_deref()
+    }
+
+    /// `(default_rank, dense_modules, moe_modules)` for an attached LoRA adapter, if any.
+    pub fn lora_meta(&self) -> Option<(usize, usize, usize)> {
+        self.shared.lora_meta
     }
 
     pub fn max_model_len(&self) -> usize {
@@ -3187,6 +3201,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     "template": template,
                     "thinking": state.config.default_thinking,
                     "vision": state.vision_config.is_some(),
+                    "lora": match state.lora_meta {
+                        Some((rank, dense, moe)) => json!({
+                            "enabled": true,
+                            "rank": rank,
+                            "dense_modules": dense,
+                            "moe_modules": moe,
+                        }),
+                        None => Value::Null,
+                    },
                     "max_model_len": state.max_model_len,
                     "concurrency": state.config.max_sequences,
                     "token_budget": state.config.token_budget,

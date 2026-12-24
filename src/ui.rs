@@ -1700,6 +1700,7 @@ pub fn print_subcommand_help(cmd: &str) {
             s.push_str(&flag("--host <HOST>", "Bind address (default: 127.0.0.1)"));
             s.push_str(&flag("--port <PORT>", "Listen port (default: 8080)"));
             s.push_str(&flag("--model-name <NAME>", "Advertised model ID (default: directory name)"));
+            s.push_str(&flag("--lora <DIR>", "PEFT LoRA adapter directory (2D dense + 3D MoE expert adapters)"));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format: native, nvfp4, mxfp4, int4-row, int8-row, mxfp8, nvfp8, int4, int8, fp16, bf16"));
             s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8 (120T W8A8/90T W4A8), fp8, mxfp4, off"));
             s.push_str(&flag("--max-model-len <N>", "Max context length (default: 32768 for Qwen4/Mistral5)"));
@@ -1732,6 +1733,7 @@ pub fn print_subcommand_help(cmd: &str) {
             ));
             s.push_str(&format!("  {} {}\n", st.magenta_bold("◢"), st.indigo_bold("OPTIONS")));
             s.push_str(&flag("--draft <DIR>", "DFlash2 draft model directory for 2x+ faster streaming"));
+            s.push_str(&flag("--lora <DIR>", "PEFT LoRA adapter directory (2D dense + 3D MoE expert adapters)"));
             s.push_str(&flag("--quant, --model-format <FMT>", "Target weight format: native, nvfp4, mxfp4, int4-row, int8-row, mxfp8, nvfp8, int4, int8, fp16, bf16"));
             s.push_str(&flag("--act-quant <MODE>", "Activation quant: auto (default), int8, fp8, mxfp4, off"));
             s.push_str(&flag("--draft-format <FMT>", "Draft format: mxfp4 (default), int4, int8, mxfp8, bf16"));

@@ -85,6 +85,29 @@ pub(crate) struct PrimExpertSlot {
     pub w2_sc_off: u32,
 }
 
+/// Optional fused `w1`/`w3` LoRA delta attachments evaluated before GLU activation inside [`PrimOp::MoeW13Act`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MoeW13Lora {
+    pub w1_rank: u32,
+    pub w3_rank: u32,
+    pub flags: u32, // bit0=w1_shared_a, bit1=w1_shared_b, bit2=w3_shared_a, bit3=w3_shared_b
+    pub w1_scale: f32,
+    pub w3_scale: f32,
+    pub selected_ids: BufRef,
+    pub h1: BufRef,
+    pub w1_b: BufRef,
+    pub h3: BufRef,
+    pub w3_b: BufRef,
+}
+
+impl MoeW13Lora {
+    pub(crate) const NONE: Self = Self {
+        w1_rank: 0, w3_rank: 0, flags: 0, w1_scale: 0.0, w3_scale: 0.0,
+        selected_ids: BufRef::NONE, h1: BufRef::NONE, w1_b: BufRef::NONE,
+        h3: BufRef::NONE, w3_b: BufRef::NONE,
+    };
+}
+
 /// Hardware-agnostic typed compute primitive command.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PrimOp {
@@ -139,7 +162,7 @@ pub(crate) enum PrimOp {
     MoeW13Act {
         tokens: u32, top_k: u32, hidden: u32, inter: u32, act_mode: MoeActMode,
         flags: u32, format: QuantFormat, beta_gate: f32, beta_up: f32,
-        selected: BufRef, x_in: BufRef, act_out: BufRef,
+        selected: BufRef, x_in: BufRef, act_out: BufRef, lora: MoeW13Lora,
     },
     MoeW2Combine {
         tokens: u32, top_k: u32, hidden: u32, inter: u32, flags: u32,
@@ -147,6 +170,18 @@ pub(crate) enum PrimOp {
     },
     GreedyArgmax {
         vocab: u32, tokens: u32, logits: BufRef, tiles_out: BufRef,
+    },
+    LoraAdd {
+        tokens: u32, in_dim: u32, out_dim: u32, rank: u32, flags: u32, scale: f32,
+        x: BufRef, a_bf16: BufRef, b_bf16: BufRef, tmp: BufRef, y: BufRef,
+    },
+    MoeLoraA {
+        tokens: u32, top_k: u32, in_dim: u32, rank: u32, shared_a: bool, per_slot_in: bool,
+        x_in: BufRef, selected_ids: BufRef, a_bf16: BufRef, h_out: BufRef,
+    },
+    MoeLoraW2Add {
+        tokens: u32, top_k: u32, hidden: u32, rank: u32, shared_b: bool, flags: u32, scale: f32,
+        weights: BufRef, selected_ids: BufRef, h2: BufRef, w2_b: BufRef, out: BufRef,
     },
 }
 
@@ -276,6 +311,37 @@ impl OpStream {
     pub(crate) fn greedy(&mut self, vocab: usize, tokens: usize, logits: BufRef, tiles_out: BufRef) {
         self.0.push(PrimOp::GreedyArgmax { vocab: vocab as u32, tokens: tokens as u32, logits, tiles_out });
     }
+
+    pub(crate) fn lora_add(
+        &mut self, tokens: usize, in_dim: usize, out_dim: usize, rank: usize,
+        flags: u32, scale: f32, x: BufRef, a_bf16: BufRef, b_bf16: BufRef, tmp: BufRef, y: BufRef,
+    ) {
+        self.0.push(PrimOp::LoraAdd {
+            tokens: tokens as u32, in_dim: in_dim as u32, out_dim: out_dim as u32,
+            rank: rank as u32, flags, scale, x, a_bf16, b_bf16, tmp, y,
+        });
+    }
+
+    pub(crate) fn moe_lora_a(
+        &mut self, tokens: usize, top_k: usize, in_dim: usize, rank: usize,
+        shared_a: bool, per_slot_in: bool, x_in: BufRef, selected_ids: BufRef, a_bf16: BufRef, h_out: BufRef,
+    ) {
+        self.0.push(PrimOp::MoeLoraA {
+            tokens: tokens as u32, top_k: top_k as u32, in_dim: in_dim as u32,
+            rank: rank as u32, shared_a, per_slot_in, x_in, selected_ids, a_bf16, h_out,
+        });
+    }
+
+    pub(crate) fn moe_lora_w2_add(
+        &mut self, tokens: usize, top_k: usize, hidden: usize, rank: usize,
+        shared_b: bool, flags: u32, scale: f32,
+        weights: BufRef, selected_ids: BufRef, h2: BufRef, w2_b: BufRef, out: BufRef,
+    ) {
+        self.0.push(PrimOp::MoeLoraW2Add {
+            tokens: tokens as u32, top_k: top_k as u32, hidden: hidden as u32,
+            rank: rank as u32, shared_b, flags, scale, weights, selected_ids, h2, w2_b, out,
+        });
+    }
 }
 
 /// Backend-owned device buffer exposed to models solely through safe typed methods.
@@ -306,6 +372,11 @@ impl DeviceBuf {
     fn slice(&self, off: usize, len: usize) -> Result<&[u8], String> {
         let buf = self.as_bytes().ok_or("cannot read from private device buffer")?;
         buf.get(off..off + len).ok_or_else(|| "device buffer read out of bounds".into())
+    }
+
+    pub(crate) fn write_bytes(&mut self, byte_off: usize, bytes: &[u8]) -> Result<(), String> {
+        self.slice_mut(byte_off, bytes.len())?.copy_from_slice(bytes);
+        Ok(())
     }
 
     pub(crate) fn write_f32(&mut self, byte_off: usize, vals: &[f32]) -> Result<(), String> {

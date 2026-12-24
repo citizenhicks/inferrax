@@ -1,7 +1,9 @@
 //! Read-only SafeTensors access. Keep the packed shards file-backed and slice only
 //! the requested projection, expert or embedding row.
+use crate::backend::DeviceBuf;
 use crate::experts::{ExpertCache, ExpertStats, Payload};
 use crate::linear::{Affine, Input, Linear, Packed, Projection, QuantProjection};
+use crate::lora::LoraAdapter;
 use crate::prism::Prism;
 use crate::quant::{ActQuantMode, QuantFormat, QuantMatrix};
 use half::{bf16, f16};
@@ -15,6 +17,7 @@ use std::fs::File;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_SHARED_ID: AtomicU64 = AtomicU64::new(1);
@@ -72,6 +75,8 @@ pub struct Checkpoint {
     entry_names: Vec<String>,
     aux_buffers: RefCell<HashMap<String, Rc<Packed>>>,
     qwen4_template: RefCell<Option<Rc<crate::qwen4::Qwen4Template>>>,
+    lora: Option<Arc<LoraAdapter>>,
+    lora_gpu: RefCell<Option<Rc<DeviceBuf>>>,
     prism: Option<Prism>,
     gpu: OnceCell<Linear>,
 }
@@ -240,6 +245,8 @@ impl Checkpoint {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { dir: dir.to_path_buf(), config, eos, entries, entry_index, entry_names, aux_buffers: RefCell::new(HashMap::new()),
             qwen4_template: RefCell::new(None),
+            lora: None,
+            lora_gpu: RefCell::new(None),
             mmap_metal: RefCell::new(HashMap::new()),
             shards, sources, experts: None, prism, gpu: OnceCell::new(),
             shared_budget: 0, shared_used: Cell::new(0),
@@ -257,6 +264,42 @@ impl Checkpoint {
     }
 
     pub fn kv_fp16(&self) -> bool { self.kv_fp16 }
+
+    /// Load and attach a validated PEFT LoRA adapter directory (`adapter_config.json`
+    /// + `adapter_model.safetensors`).
+    ///
+    /// # Safety
+    /// Adapter SafeTensors files inside `dir` must remain immutable while this checkpoint
+    /// (or any decoder created from it) is alive.
+    pub unsafe fn load_lora(&mut self, dir: &Path) -> Result<(), String> {
+        // SAFETY: caller upholds the immutability invariant for `dir`.
+        let adapter = unsafe { LoraAdapter::open(dir)? };
+        self.set_lora(Some(Arc::new(adapter)));
+        Ok(())
+    }
+
+    /// Attach a pre-loaded [`LoraAdapter`] (or `None` to detach).
+    pub fn set_lora(&mut self, adapter: Option<Arc<LoraAdapter>>) {
+        self.lora = adapter;
+        *self.lora_gpu.borrow_mut() = None;
+    }
+
+    /// Borrow the currently attached LoRA adapter, if any.
+    pub fn lora(&self) -> Option<&Arc<LoraAdapter>> { self.lora.as_ref() }
+
+    pub(crate) fn has_cached_lora_buf(&self) -> bool { self.lora_gpu.borrow().is_some() }
+
+    /// Share one uploaded BF16 LoRA device buffer across all concurrent decoders of this checkpoint.
+    pub(crate) fn get_or_init_lora_buf(
+        &self, build: impl FnOnce() -> Result<DeviceBuf, String>,
+    ) -> Result<Rc<DeviceBuf>, String> {
+        if let Some(existing) = self.lora_gpu.borrow().as_ref() {
+            return Ok(Rc::clone(existing));
+        }
+        let buf = Rc::new(build()?);
+        *self.lora_gpu.borrow_mut() = Some(Rc::clone(&buf));
+        Ok(buf)
+    }
 
     /// Quantize eligible target-model shared/dense projections at load time into `fmt`
     /// (e.g. `QuantFormat::NvFp4`, `MxFp4`, `Int8Row`, `Int4Row`). `None` uses on-disk format.
@@ -1694,7 +1737,8 @@ impl Checkpoint {
                 }
             }
 
-            let slab_aligned = w_per.is_multiple_of(256)
+            let slab_aligned = (w_per + s_per) >= 16384
+                && w_per.is_multiple_of(256)
                 && s_per.is_multiple_of(256)
                 && ql.scales_offset == w_per
                 && ql.total_bytes == w_per + s_per;

@@ -102,6 +102,11 @@ impl Checkpoint {
             .and_then(|v| v.as_u64())
             .filter(|n| (1..=4_194_304).contains(n))
             .ok_or("invalid vocab_size")? as usize;
+        if self.lora().is_some()
+            && matches!(kind, "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "qwen3_next" | "qwen4_moe_text" | "mistral_large5")
+        {
+            return Err(format!("LoRA adapters are only supported on plug-in ModelBackend architectures (not {kind})"));
+        }
         let mut state = match kind {
             "qwen3_5_text" | "qwen3_5_moe_text" | "qwen3_5" | "qwen3_5_moe" | "qwen3_next" => {
                 State::Qwen35(Qwen35::new(self)?)
@@ -202,6 +207,7 @@ impl Decoder<'_> {
                 }
                 let (hidden, _) = b.forward_chunk(self.checkpoint, tokens, start, false)?;
                 let mut logits = self.checkpoint.linear(b.head_base(), &hidden)?;
+                b.apply_head_lora(self.checkpoint, &hidden, &mut logits)?;
                 b.postprocess_logits(&mut logits);
                 return self.finish_projection(end, logits);
             }
@@ -220,6 +226,7 @@ impl Decoder<'_> {
             None => {
                 if let State::Plugin(b) = &self.state {
                     let mut logits = self.checkpoint.linear(self.head(), &hidden)?;
+                    b.apply_head_lora(self.checkpoint, &hidden, &mut logits)?;
                     b.postprocess_logits(&mut logits);
                     greedy_token(&logits)?
                 } else {

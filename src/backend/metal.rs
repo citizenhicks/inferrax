@@ -64,12 +64,18 @@ impl NativePrimOp {
             }
             PrimOp::RouterTopK { tokens, num_experts, top_k, layer_id, max_misses, route_scale, logits, bias, table, selected, weights, selected_ids, miss_buf } =>
                 Self::with(10, &[tokens, num_experts, top_k, layer_id, max_misses], &[route_scale], &[logits, bias, table, selected, weights, selected_ids, miss_buf]),
-            PrimOp::MoeW13Act { tokens, top_k, hidden, inter, act_mode, flags, format, beta_gate, beta_up, selected, x_in, act_out } =>
-                Self::with(11, &[tokens, top_k, hidden, inter, act_mode as u32, flags, format as u32], &[beta_gate, beta_up], &[selected, x_in, act_out]),
+            PrimOp::MoeW13Act { tokens, top_k, hidden, inter, act_mode, flags, format, beta_gate, beta_up, selected, x_in, act_out, lora } =>
+                Self::with(11, &[tokens, top_k, hidden, inter, act_mode as u32, flags, format as u32, lora.w1_rank, lora.w3_rank, lora.flags], &[beta_gate, beta_up, lora.w1_scale, lora.w3_scale], &[selected, x_in, act_out, lora.selected_ids, lora.h1, lora.w1_b, lora.h3, lora.w3_b]),
             PrimOp::MoeW2Combine { tokens, top_k, hidden, inter, flags, format, selected, weights, act_in, out } =>
                 Self::with(12, &[tokens, top_k, hidden, inter, 0, flags, format as u32], &[], &[selected, weights, act_in, out]),
             PrimOp::GreedyArgmax { vocab, tokens, logits, tiles_out } =>
                 Self::with(13, &[vocab, tokens], &[], &[logits, tiles_out]),
+            PrimOp::LoraAdd { tokens, in_dim, out_dim, rank, flags, scale, x, a_bf16, b_bf16, tmp, y } =>
+                Self::with(14, &[tokens, in_dim, out_dim, rank, flags], &[scale], &[x, a_bf16, b_bf16, tmp, y]),
+            PrimOp::MoeLoraA { tokens, top_k, in_dim, rank, shared_a, per_slot_in, x_in, selected_ids, a_bf16, h_out } =>
+                Self::with(15, &[tokens, top_k, in_dim, rank, u32::from(shared_a) | (u32::from(per_slot_in) << 1)], &[], &[x_in, selected_ids, a_bf16, h_out]),
+            PrimOp::MoeLoraW2Add { tokens, top_k, hidden, rank, shared_b, flags, scale, weights, selected_ids, h2, w2_b, out } =>
+                Self::with(16, &[tokens, top_k, hidden, rank, u32::from(shared_b), flags], &[scale], &[weights, selected_ids, h2, w2_b, out]),
         }
     }
 }
@@ -326,8 +332,13 @@ mod tests {
             backend.exec(&[&io, &ring, &kv], &[], BufRef::NONE, ops.as_slice()).unwrap();
             for (g, &wt) in io.read_f32(14336, 128).unwrap().iter().zip(&want_o) { assert!((g - wt).abs() < 1e-5); }
         }
+    }
 
-        // 3. Router + Indirect Resident MoE (BF16)
+    #[test]
+    fn metal_backend_indirect_moe_matches_cpu() {
+        let linear = Linear::new().expect("metal");
+        let backend: &dyn ComputeBackend = &MetalBackend::new(&linear);
+        let mut io = backend.alloc_shared(16384).expect("io");
         let (hidden, inter) = (32usize, 16usize);
         let (logits, bias) = ([0.2f32, -0.5, 1.3, 0.7], [0.0f32, 2.0, -0.1, 0.5]);
         let routed = route_biased_sigmoid(&logits, &bias, 2, 8.0).unwrap();
@@ -339,9 +350,8 @@ mod tests {
             let v13: Vec<f32> = (0..2 * inter * hidden).map(|i| half::bf16::from_f32((((e * 17 + i) as f32) * 0.13).sin() * 0.5).to_f32()).collect();
             let v2: Vec<f32> = (0..hidden * inter).map(|i| half::bf16::from_f32((((e * 29 + i) as f32) * 0.19).cos() * 0.5).to_f32()).collect();
             let to_bf16 = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|&x| half::bf16::from_f32(x).to_le_bytes()).collect() };
-            let (r13, r2) = (to_bf16(&v13), to_bf16(&v2));
-            b13.as_bytes_mut().unwrap()[..r13.len()].copy_from_slice(&r13);
-            b2.as_bytes_mut().unwrap()[..r2.len()].copy_from_slice(&r2);
+            b13.write_bytes(0, &to_bf16(&v13)).unwrap();
+            b2.write_bytes(0, &to_bf16(&v2)).unwrap();
             *slot = PrimExpertSlot { w13_addr: b13.gpu_addr(), w2_addr: b2.gpu_addr(), w13_tscale: 1.0, w2_tscale: 1.0, w13_sc_off: 0, w2_sc_off: 0 };
             w13_bufs.push(b13); w2_bufs.push(b2); w13_f32.push(v13); w2_f32.push(v2);
         }
@@ -376,6 +386,7 @@ mod tests {
                 act_mode: MoeActMode::SiTuInterleaved, flags: 0, format: QuantFormat::Bf16,
                 beta_gate: 4.0, beta_up: 25.0,
                 selected: BufRef::new(0, 2048), x_in: BufRef::new(0, 1024), act_out: BufRef::new(0, 5120),
+                lora: MoeW13Lora::NONE,
             },
             PrimOp::Barrier,
             PrimOp::MoeW2Combine {
@@ -387,5 +398,126 @@ mod tests {
         ]).unwrap();
         assert_eq!(io.read_u32(4608).unwrap(), 0);
         for (g, &wt) in io.read_f32(6144, hidden).unwrap().iter().zip(&want) { assert!((g - wt).abs() < 1e-4); }
+    }
+
+    #[test]
+    fn metal_backend_lora_dense_and_moe_match_cpu() {
+        let linear = Linear::new().expect("metal");
+        let backend: &dyn ComputeBackend = &MetalBackend::new(&linear);
+        let mut io = backend.alloc_shared(65536).expect("io");
+        let mut ops = OpStream::default();
+        let to_bf16_vals = |v: &[f32]| -> (Vec<f32>, Vec<u8>) {
+            let q: Vec<f32> = v.iter().map(|&x| half::bf16::from_f32(x).to_f32()).collect();
+            let b: Vec<u8> = q.iter().flat_map(|&x| half::bf16::from_f32(x).to_le_bytes()).collect();
+            (q, b)
+        };
+
+        // 1. Dense LoraAdd (2 tokens)
+        let (r_d, in_d, out_d, sc_d) = (4usize, 32usize, 24usize, 0.75f32);
+        let dx: Vec<f32> = (0..2 * in_d).map(|i| ((i as f32) * 0.23).sin()).collect();
+        let dy0: Vec<f32> = (0..2 * out_d).map(|i| ((i as f32) * 0.17).cos()).collect();
+        let (da_q, da_b) = to_bf16_vals(&(0..r_d * in_d).map(|i| ((i as f32) * 0.11).sin() * 0.4).collect::<Vec<_>>());
+        let (db_q, db_b) = to_bf16_vals(&(0..out_d * r_d).map(|i| ((i as f32) * 0.31).cos() * 0.4).collect::<Vec<_>>());
+        let mut want_dy = dy0.clone();
+        for t in 0..2 {
+            let h_vec: Vec<f32> = (0..r_d).map(|r| (0..in_d).map(|c| dx[t * in_d + c] * da_q[r * in_d + c]).sum()).collect();
+            for o in 0..out_d {
+                want_dy[t * out_d + o] += sc_d * (0..r_d).map(|r| h_vec[r] * db_q[o * r_d + r]).sum::<f32>();
+            }
+        }
+        io.write_f32(8192, &dx).unwrap();
+        io.write_f32(8704, &dy0).unwrap();
+        io.write_bytes(9216, &da_b).unwrap();
+        io.write_bytes(9728, &db_b).unwrap();
+        ops.lora_add(2, in_d, out_d, r_d, 0, sc_d, BufRef::new(0, 8192), BufRef::new(0, 9216), BufRef::new(0, 9728), BufRef::new(0, 10240), BufRef::new(0, 8704));
+        backend.exec(&[&io], &[], BufRef::NONE, ops.as_slice()).unwrap();
+        for (g, &wt) in io.read_f32(8704, 2 * out_d).unwrap().iter().zip(&want_dy) { assert!((g - wt).abs() < 1e-4); }
+
+        // 2. Stacked-MoE LoRA (shared-A/per-expert-B w1, per-expert-A/shared-B w3 & w2)
+        let (hidden, inter, rm, sc1, sc3, sc2) = (32usize, 16usize, 4usize, 0.5f32, 0.8f32, 0.6f32);
+        let (logits, bias) = ([0.2f32, -0.5, 1.3, 0.7], [0.0f32, 2.0, -0.1, 0.5]);
+        let routed = route_biased_sigmoid(&logits, &bias, 2, 8.0).unwrap();
+        let (mut w13_bufs, mut w2_bufs, mut w13_f32, mut w2_f32) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut slots = [PrimExpertSlot::default(); 4];
+        for (e, slot) in slots.iter_mut().enumerate() {
+            let mut b13 = backend.alloc_shared(2 * inter * hidden * 2).unwrap();
+            let mut b2 = backend.alloc_shared(hidden * inter * 2).unwrap();
+            let (v13, r13) = to_bf16_vals(&(0..2 * inter * hidden).map(|i| (((e * 17 + i) as f32) * 0.13).sin() * 0.5).collect::<Vec<_>>());
+            let (v2, r2) = to_bf16_vals(&(0..hidden * inter).map(|i| (((e * 29 + i) as f32) * 0.19).cos() * 0.5).collect::<Vec<_>>());
+            b13.write_bytes(0, &r13).unwrap();
+            b2.write_bytes(0, &r2).unwrap();
+            *slot = PrimExpertSlot { w13_addr: b13.gpu_addr(), w2_addr: b2.gpu_addr(), w13_tscale: 1.0, w2_tscale: 1.0, w13_sc_off: 0, w2_sc_off: 0 };
+            w13_bufs.push(b13); w2_bufs.push(b2); w13_f32.push(v13); w2_f32.push(v2);
+        }
+        let x: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.27).sin()).collect();
+        let (w1a_q, w1a_b) = to_bf16_vals(&(0..rm * hidden).map(|i| ((i as f32) * 0.13).sin() * 0.3).collect::<Vec<_>>());
+        let (w1b_q, w1b_b) = to_bf16_vals(&(0..4 * inter * rm).map(|i| ((i as f32) * 0.19).cos() * 0.3).collect::<Vec<_>>());
+        let (w3a_q, w3a_b) = to_bf16_vals(&(0..4 * rm * hidden).map(|i| ((i as f32) * 0.29).sin() * 0.3).collect::<Vec<_>>());
+        let (w3b_q, w3b_b) = to_bf16_vals(&(0..inter * rm).map(|i| ((i as f32) * 0.37).cos() * 0.3).collect::<Vec<_>>());
+        let (w2a_q, w2a_b) = to_bf16_vals(&(0..4 * rm * inter).map(|i| ((i as f32) * 0.41).sin() * 0.3).collect::<Vec<_>>());
+        let (w2b_q, w2b_b) = to_bf16_vals(&(0..hidden * rm).map(|i| ((i as f32) * 0.43).cos() * 0.3).collect::<Vec<_>>());
+        let mut want_moe = vec![0.0f32; hidden];
+        for &(eid, weight) in &routed {
+            let mut gu: Vec<f32> = (0..2 * inter).map(|r| (0..hidden).map(|c| w13_f32[eid][r * hidden + c] * x[c]).sum()).collect();
+            let h1v: Vec<f32> = (0..rm).map(|r| (0..hidden).map(|c| x[c] * w1a_q[r * hidden + c]).sum()).collect();
+            let h3v: Vec<f32> = (0..rm).map(|r| (0..hidden).map(|c| x[c] * w3a_q[(eid * rm + r) * hidden + c]).sum()).collect();
+            for j in 0..inter {
+                gu[2 * j] += sc1 * (0..rm).map(|r| h1v[r] * w1b_q[(eid * inter + j) * rm + r]).sum::<f32>();
+                gu[2 * j + 1] += sc3 * (0..rm).map(|r| h3v[r] * w3b_q[j * rm + r]).sum::<f32>();
+            }
+            let mut act = vec![0.0f32; inter];
+            apply_situ_glu_interleaved(&gu, 4.0, 25.0, &mut act).unwrap();
+            let h2v: Vec<f32> = (0..rm).map(|r| (0..inter).map(|c| act[c] * w2a_q[(eid * rm + r) * inter + c]).sum()).collect();
+            for (r, dst) in want_moe.iter_mut().enumerate() {
+                let base_v: f32 = (0..inter).map(|c| w2_f32[eid][r * inter + c] * act[c]).sum();
+                let lora_v: f32 = sc2 * (0..rm).map(|k| h2v[k] * w2b_q[r * rm + k]).sum::<f32>();
+                *dst += weight * (base_v + lora_v);
+            }
+        }
+        bf16_round_in_place(&mut want_moe);
+        io.write_f32(0, &logits).unwrap();
+        io.write_f32(256, &bias).unwrap();
+        io.write_slots(512, &slots).unwrap();
+        io.write_f32(1024, &x).unwrap();
+        for (off, bytes) in [(16384, &w1a_b), (17408, &w1b_b), (18432, &w3a_b), (20480, &w3b_b), (21504, &w2a_b), (23552, &w2b_b)] {
+            io.write_bytes(off, bytes).unwrap();
+        }
+        let slabs: Vec<SlabRef> = w13_bufs.iter().chain(&w2_bufs)
+            .map(|b| SlabRef { raw_handle: MetalBackend::metal_ptr(b).unwrap() as usize }).collect();
+        ops.clear();
+        ops.push(PrimOp::RouterTopK {
+            tokens: 1, num_experts: 4, top_k: 2, layer_id: 0, max_misses: 16, route_scale: 8.0,
+            logits: BufRef::new(0, 0), bias: BufRef::new(0, 256), table: BufRef::new(0, 512),
+            selected: BufRef::new(0, 2048), weights: BufRef::new(0, 2560),
+            selected_ids: BufRef::new(0, 3072), miss_buf: BufRef::new(0, 4096),
+        });
+        ops.barrier();
+        ops.moe_lora_a(1, 2, hidden, rm, true, false, BufRef::new(0, 1024), BufRef::new(0, 3072), BufRef::new(0, 16384), BufRef::new(0, 24576));
+        ops.moe_lora_a(1, 2, hidden, rm, false, false, BufRef::new(0, 1024), BufRef::new(0, 3072), BufRef::new(0, 18432), BufRef::new(0, 25088));
+        ops.barrier();
+        ops.push(PrimOp::MoeW13Act {
+            tokens: 1, top_k: 2, hidden: hidden as u32, inter: inter as u32,
+            act_mode: MoeActMode::SiTuInterleaved, flags: 0, format: QuantFormat::Bf16,
+            beta_gate: 4.0, beta_up: 25.0,
+            selected: BufRef::new(0, 2048), x_in: BufRef::new(0, 1024), act_out: BufRef::new(0, 5120),
+            lora: MoeW13Lora {
+                w1_rank: rm as u32, w3_rank: rm as u32, flags: 1 | 8,
+                w1_scale: sc1, w3_scale: sc3, selected_ids: BufRef::new(0, 3072),
+                h1: BufRef::new(0, 24576), w1_b: BufRef::new(0, 17408),
+                h3: BufRef::new(0, 25088), w3_b: BufRef::new(0, 20480),
+            },
+        });
+        ops.barrier();
+        ops.push(PrimOp::MoeW2Combine {
+            tokens: 1, top_k: 2, hidden: hidden as u32, inter: inter as u32,
+            flags: 0, format: QuantFormat::Bf16,
+            selected: BufRef::new(0, 2048), weights: BufRef::new(0, 2560),
+            act_in: BufRef::new(0, 5120), out: BufRef::new(0, 6144),
+        });
+        ops.moe_lora_a(1, 2, inter, rm, false, true, BufRef::new(0, 5120), BufRef::new(0, 3072), BufRef::new(0, 21504), BufRef::new(0, 25600));
+        ops.barrier();
+        ops.moe_lora_w2_add(1, 2, hidden, rm, true, PRIM_FLAG_BF16_ROUND, sc2, BufRef::new(0, 2560), BufRef::new(0, 3072), BufRef::new(0, 25600), BufRef::new(0, 23552), BufRef::new(0, 6144));
+        backend.exec(&[&io], &slabs, BufRef::new(0, 4608), ops.as_slice()).unwrap();
+        for (g, &wt) in io.read_f32(6144, hidden).unwrap().iter().zip(&want_moe) { assert!((g - wt).abs() < 1e-4, "moe_lora: {g} vs {wt}"); }
     }
 }

@@ -534,10 +534,11 @@ kernel void prim_router_topk_check(constant PrimRouterParams &p [[buffer(0)]],
     }
 }
 
-// 9 & 10. Generic Indirect Resident MoE W13 (+ Interleaved GLU) & W2 Combine
+// 9 & 10. Generic Indirect Resident MoE W13 (+ Interleaved GLU + Optional LoRA) & W2 Combine
 struct PrimMoeParams {
     uint tokens, top_k, hidden, inter, act_mode, flags;
-    float beta_gate, beta_up;
+    uint lora_w1_rank, lora_w3_rank, lora_flags, pad0;
+    float beta_gate, beta_up, lora_w1_scale, lora_w3_scale;
 };
 
 template <int FMT>
@@ -560,11 +561,36 @@ inline float prim_quant_dot8(device const uchar *wrow, device const uchar *srow,
     }
 }
 
+inline void prim_moe_lora_b_accum(uint slot, uint top_k, uint inter, uint j0, bool has1,
+                                  uint rank, uint flags, uint shift, float scale,
+                                  device const uint *selected_ids, device const float *h_buf,
+                                  device const bfloat *w_b, uint lane,
+                                  thread float &a0, thread float &a1) {
+    uint h_row = (flags & (1u << shift)) ? (slot / top_k) : slot;
+    uint eb = (flags & (2u << shift)) ? 0u : selected_ids[slot];
+    device const float *hr = h_buf + ulong(h_row) * rank;
+    device const bfloat *b0 = w_b + (ulong(eb) * inter + j0) * rank;
+    device const bfloat *b1 = has1 ? (b0 + rank) : b0;
+    float d0 = 0.0f, d1 = 0.0f;
+    for (uint r = lane; r < rank; r += 32u) {
+        float hv = hr[r];
+        d0 = fma(hv, float(b0[r]), d0);
+        d1 = fma(hv, float(b1[r]), d1);
+    }
+    a0 = fma(simd_sum(d0), scale, a0);
+    a1 = fma(simd_sum(d1), scale, a1);
+}
+
 template <int FMT>
 inline void prim_moe_w13_impl(constant PrimMoeParams &p,
                               device const PrimExpertSlot *selected,
                               device const float *x_in,
                               device float *act_out,
+                              device const uint *selected_ids,
+                              device const float *h1,
+                              device const bfloat *w1_b,
+                              device const float *h3,
+                              device const bfloat *w3_b,
                               device const uint *stop,
                               uint2 tgid, uint sg, uint nsgs, uint lane) {
     if (*stop) return;
@@ -598,6 +624,14 @@ inline void prim_moe_w13_impl(constant PrimMoeParams &p,
     if constexpr (FMT == 10) {
         ag0 *= es.w13_tscale; au0 *= es.w13_tscale;
         ag1 *= es.w13_tscale; au1 *= es.w13_tscale;
+    }
+    if (p.lora_w1_rank != 0u) {
+        prim_moe_lora_b_accum(slot, p.top_k, p.inter, j0, has1, p.lora_w1_rank, p.lora_flags, 0u,
+                              p.lora_w1_scale, selected_ids, h1, w1_b, lane, ag0, ag1);
+    }
+    if (p.lora_w3_rank != 0u) {
+        prim_moe_lora_b_accum(slot, p.top_k, p.inter, j0, has1, p.lora_w3_rank, p.lora_flags, 2u,
+                              p.lora_w3_scale, selected_ids, h3, w3_b, lane, au0, au1);
     }
     if (lane == 0u) {
         float y0 = (p.act_mode == 0u)
@@ -677,12 +711,18 @@ kernel void NAME(constant PrimMoeParams &p [[buffer(0)]],                       
                  device const PrimExpertSlot *selected [[buffer(1)]],                 \
                  device const float *x_in [[buffer(2)]],                              \
                  device float *act_out [[buffer(3)]],                                 \
-                 device const uint *stop [[buffer(4)]],                               \
+                 device const uint *selected_ids [[buffer(4)]],                       \
+                 device const float *h1 [[buffer(5)]],                                \
+                 device const bfloat *w1_b [[buffer(6)]],                             \
+                 device const float *h3 [[buffer(7)]],                                \
+                 device const bfloat *w3_b [[buffer(8)]],                             \
+                 device const uint *stop [[buffer(9)]],                               \
                  uint2 tgid [[threadgroup_position_in_grid]],                         \
                  uint sg [[simdgroup_index_in_threadgroup]],                          \
                  uint nsgs [[simdgroups_per_threadgroup]],                            \
                  uint lane [[thread_index_in_simdgroup]]) {                           \
-    prim_moe_w13_impl<FMT>(p, selected, x_in, act_out, stop, tgid, sg, nsgs, lane);   \
+    prim_moe_w13_impl<FMT>(p, selected, x_in, act_out, selected_ids,                  \
+                           h1, w1_b, h3, w3_b, stop, tgid, sg, nsgs, lane);           \
 }
 #define DEFINE_PRIM_MOE_W2(NAME, FMT)                                                 \
 kernel void NAME(constant PrimMoeParams &p [[buffer(0)]],                             \
@@ -706,3 +746,161 @@ DEFINE_PRIM_MOE_W2(prim_moe_w2_nvfp4, 10)
 DEFINE_PRIM_MOE_W2(prim_moe_w2_mxfp8,  7)
 DEFINE_PRIM_MOE_W2(prim_moe_w2_mxfp4,  8)
 DEFINE_PRIM_MOE_W2(prim_moe_w2_bf16,   1)
+
+// 11. Generic Dense & Stacked-MoE BF16 LoRA Primitives (unmerged runtime adapters)
+struct PrimLoraParams {
+    uint tokens, in_dim, out_dim, rank, flags;
+    float scale;
+};
+
+kernel void prim_lora_a(constant PrimLoraParams &p [[buffer(0)]],
+                        device const float *x [[buffer(1)]],
+                        device const bfloat *a [[buffer(2)]],
+                        device float *tmp [[buffer(3)]],
+                        device const uint *stop [[buffer(4)]],
+                        uint2 tgid [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint2 tg_dims [[threads_per_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint r = tgid.x, tok = tgid.y;
+    if (*stop || r >= p.rank || tok >= p.tokens) return;
+    threadgroup float partials[8];
+    device const float *xr = x + ulong(tok) * p.in_dim;
+    device const bfloat *ar = a + ulong(r) * p.in_dim;
+    float acc = 0.0f;
+    if ((p.in_dim & 3u) == 0u) {
+        uint n4 = p.in_dim >> 2;
+        device const float4 *x4 = reinterpret_cast<device const float4 *>(xr);
+        device const uint2 *a4 = reinterpret_cast<device const uint2 *>(ar);
+        for (uint i = tid; i < n4; i += tg_dims.x) {
+            acc += dot(x4[i], float4(as_type<bfloat4>(a4[i])));
+        }
+    } else {
+        for (uint i = tid; i < p.in_dim; i += tg_dims.x) {
+            acc = fma(xr[i], float(ar[i]), acc);
+        }
+    }
+    float sum = prim_tg_sum(acc, partials, lane, sg, tg_dims.x);
+    if (tid == 0u) tmp[ulong(tok) * p.rank + r] = sum;
+}
+
+kernel void prim_lora_b_add(constant PrimLoraParams &p [[buffer(0)]],
+                            device const float *tmp [[buffer(1)]],
+                            device const bfloat *b [[buffer(2)]],
+                            device float *y [[buffer(3)]],
+                            device const uint *stop [[buffer(4)]],
+                            uint2 tgid [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint o = tgid.x * 4u + sg, tok = tgid.y;
+    if (*stop || o >= p.out_dim || tok >= p.tokens) return;
+    device const float *tr = tmp + ulong(tok) * p.rank;
+    device const bfloat *br = b + ulong(o) * p.rank;
+    float acc = 0.0f;
+    for (uint r = lane; r < p.rank; r += 32u) {
+        acc = fma(tr[r], float(br[r]), acc);
+    }
+    float delta = simd_sum(acc) * p.scale;
+    if (lane == 0u) {
+        ulong idx = ulong(tok) * p.out_dim + o;
+        y[idx] = prim_maybe_bf16(y[idx] + delta, p.flags);
+    }
+}
+
+constant uint PRIM_MOE_LORA_SHARED_A    = 1u << 0;
+constant uint PRIM_MOE_LORA_PER_SLOT_IN = 1u << 1;
+
+struct PrimMoeLoraAParams {
+    uint tokens, top_k, in_dim, rank, flags, pad0;
+};
+
+kernel void prim_moe_lora_a(constant PrimMoeLoraAParams &p [[buffer(0)]],
+                            device const float *x_in [[buffer(1)]],
+                            device const uint *selected_ids [[buffer(2)]],
+                            device const bfloat *a_bf16 [[buffer(3)]],
+                            device float *h_out [[buffer(4)]],
+                            device const uint *stop [[buffer(5)]],
+                            uint2 tgid [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint2 tg_dims [[threads_per_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint r = tgid.x, row = tgid.y;
+    bool shared_a = (p.flags & PRIM_MOE_LORA_SHARED_A) != 0u;
+    bool per_slot_in = (p.flags & PRIM_MOE_LORA_PER_SLOT_IN) != 0u;
+    uint n_rows = (shared_a && !per_slot_in) ? p.tokens : (p.tokens * p.top_k);
+    if (*stop || r >= p.rank || row >= n_rows) return;
+
+    threadgroup float partials[8];
+    uint x_row = (shared_a && !per_slot_in) ? row : (per_slot_in ? row : (row / p.top_k));
+    uint ea = shared_a ? 0u : selected_ids[row];
+    device const float *xr = x_in + ulong(x_row) * p.in_dim;
+    device const bfloat *ar = a_bf16 + (ulong(ea) * p.rank + r) * p.in_dim;
+
+    float acc = 0.0f;
+    if ((p.in_dim & 3u) == 0u) {
+        uint n4 = p.in_dim >> 2;
+        device const float4 *x4 = reinterpret_cast<device const float4 *>(xr);
+        device const uint2 *a4 = reinterpret_cast<device const uint2 *>(ar);
+        for (uint i = tid; i < n4; i += tg_dims.x) {
+            acc += dot(x4[i], float4(as_type<bfloat4>(a4[i])));
+        }
+    } else {
+        for (uint i = tid; i < p.in_dim; i += tg_dims.x) {
+            acc = fma(xr[i], float(ar[i]), acc);
+        }
+    }
+    float sum = prim_tg_sum(acc, partials, lane, sg, tg_dims.x);
+    if (tid == 0u) h_out[ulong(row) * p.rank + r] = sum;
+}
+
+struct PrimMoeLoraW2Params {
+    uint tokens, top_k, hidden, rank, shared_b, flags;
+    float scale;
+    uint pad0;
+};
+
+kernel void prim_moe_lora_w2_add(constant PrimMoeLoraW2Params &p [[buffer(0)]],
+                                 device const float *weights [[buffer(1)]],
+                                 device const uint *selected_ids [[buffer(2)]],
+                                 device const float *h2 [[buffer(3)]],
+                                 device const bfloat *w2_b [[buffer(4)]],
+                                 device float *out [[buffer(5)]],
+                                 device const uint *stop [[buffer(6)]],
+                                 uint2 tgid [[threadgroup_position_in_grid]],
+                                 uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tgid.x * 4u + sg, tok = tgid.y;
+    if (*stop || row >= p.hidden || tok >= p.tokens) return;
+    float acc = 0.0f;
+    if (p.shared_b) {
+        device const bfloat *br = w2_b + ulong(row) * p.rank;
+        for (uint r = lane; r < p.rank; r += 32u) {
+            float hw = 0.0f;
+            for (uint k = 0u; k < p.top_k; ++k) {
+                uint slot = tok * p.top_k + k;
+                hw = fma(weights[slot], h2[ulong(slot) * p.rank + r], hw);
+            }
+            acc = fma(hw, float(br[r]), acc);
+        }
+    } else {
+        for (uint k = 0u; k < p.top_k; ++k) {
+            uint slot = tok * p.top_k + k;
+            uint eb = selected_ids[slot];
+            float wk = weights[slot];
+            device const float *hr = h2 + ulong(slot) * p.rank;
+            device const bfloat *br = w2_b + (ulong(eb) * p.hidden + row) * p.rank;
+            float dk = 0.0f;
+            for (uint r = lane; r < p.rank; r += 32u) {
+                dk = fma(hr[r], float(br[r]), dk);
+            }
+            acc = fma(wk, dk, acc);
+        }
+    }
+    float delta = simd_sum(acc) * p.scale;
+    if (lane == 0u) {
+        ulong idx = ulong(tok) * p.hidden + row;
+        out[idx] = prim_maybe_bf16(out[idx] + delta, p.flags);
+    }
+}

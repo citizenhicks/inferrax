@@ -3,13 +3,15 @@
 
 use crate::Checkpoint;
 use crate::backend::{
-    ArenaLayout, BufRef, DeviceBuf, MoeActMode, NormMode, OpStream, PRIM_FLAG_BF16_ROUND,
-    PrimExpertSlot, PrimOp, VecOp, WeightRef,
+    ArenaLayout, BufRef, DeviceBuf, MoeActMode, MoeW13Lora, NormMode, OpStream,
+    PRIM_FLAG_BF16_ROUND, PrimExpertSlot, PrimOp, VecOp, WeightRef,
 };
 use crate::checkpoint::StackedExpertSpec;
+use crate::lora::{DenseLora, MoeLora};
 use crate::models::{
-    CPU_PREFILL_TILE, Cfg, DeviceKvPool, DeviceSnap, GPU_MAX_TILE, HeadReq, ModelBackend,
-    PluginPromptSnap, TileOut, emit_device_head, load_vec, read_device_head, run_device_tiles,
+    CPU_PREFILL_TILE, Cfg, DenseLoraGpu, DeviceKvPool, DeviceSnap, GPU_MAX_TILE, HeadReq,
+    LoraGpuPacker, ModelBackend, MoeLoraGpu, PluginPromptSnap, TileOut, apply_dense_lora_batch,
+    emit_dense_lora_group, emit_device_head, load_vec, read_device_head, run_device_tiles,
 };
 use crate::primitives::attention::{GqaCache, GqaConfig, KvSnapshot, RelBiasInput};
 use crate::primitives::attn_res::{
@@ -24,6 +26,7 @@ use crate::primitives::norm::{
 };
 use crate::quant::QuantFormat;
 use serde_json::Value;
+use std::rc::Rc;
 
 const MAX_MISSES: usize = 2048;
 
@@ -31,6 +34,7 @@ const MAX_MISSES: usize = 2048;
 struct Inkling2Config {
     hidden_size: usize,
     num_layers: usize,
+    vocab_size: usize,
     unpadded_vocab_size: usize,
     num_heads: usize,
     num_kv_heads: usize,
@@ -90,7 +94,7 @@ impl Inkling2Config {
         } else { (0, 0, 1) };
 
         Ok(Self {
-            hidden_size, num_layers, num_heads, num_kv_heads, head_dim, is_sliding,
+            hidden_size, num_layers, vocab_size, num_heads, num_kv_heads, head_dim, is_sliding,
             unpadded_vocab_size: c.opt_usize(&["unpadded_vocab_size"], vocab_size).min(vocab_size),
             swa_num_heads: c.opt_usize(&["swa_num_attention_heads"], num_heads),
             swa_num_kv_heads: c.opt_usize(&["swa_num_key_value_heads"], num_kv_heads),
@@ -148,6 +152,8 @@ struct PhysicalLayer {
     router_bias: Vec<f32>,
     w13_spec: StackedExpertSpec,
     w2_spec: StackedExpertSpec,
+    dense_loras: [Option<DenseLora>; 8],
+    moe_loras: [Option<MoeLora>; 3], // w1, w3, w2
 }
 
 #[derive(Clone)]
@@ -182,6 +188,8 @@ struct InklingLayerGpu {
     w13_fmt: QuantFormat,
     w2_fmt: QuantFormat,
     w: [WeightRef; 8], // wq, wk, wv, wr, gate_attn, sink, wo, router
+    dense_loras: [Option<DenseLoraGpu>; 8],
+    moe_loras: [Option<MoeLoraGpu>; 3], // w1, w3, w2
     k_dyn: Option<WeightRef>,
     v_dyn: Option<WeightRef>,
     controllers: Option<[[WeightRef; 3]; 4]>,
@@ -193,6 +201,8 @@ struct ConvSlotOffsets { k_ring: usize, v_ring: usize, pa_ring: usize, pm_ring: 
 struct InklingDeviceState {
     ring_slots: usize,
     aux_buf: DeviceBuf,
+    lora_buf: Option<Rc<DeviceBuf>>,
+    lora_tmp_slot_bytes: usize,
     table_buf: DeviceBuf,
     arena: DeviceBuf,
     io_buf: DeviceBuf,
@@ -210,7 +220,8 @@ struct InklingDeviceState {
     off_k_dyn: usize, off_v_dyn: usize, off_attn_out: usize, off_wo_out: usize, off_residual: usize,
     off_mlp_in: usize, off_mlp_normed: usize, off_router_logits: usize, off_sel_slots: usize,
     off_sel_weights: usize, off_moe_act: usize, off_mlp_out: usize, off_final_in: usize,
-    off_final_h: usize, off_logits: usize,
+    off_final_h: usize, off_logits: usize, off_lora_tmp: usize,
+    off_moe_h1: usize, off_moe_h3: usize, off_moe_h2: usize,
     io_x_in: usize, io_stop: usize, io_misses: usize, io_sel_ids: usize,
     io_hidden_out: usize, io_greedy_tiles: usize, io_logits_out: usize,
     layers: Vec<InklingLayerGpu>,
@@ -218,6 +229,7 @@ struct InklingDeviceState {
     last_gens: Vec<(u64, u64)>,
     slot_scratch: Vec<PrimExpertSlot>,
     lm_head: Option<WeightRef>,
+    head_lora: Option<DenseLoraGpu>,
     ops: OpStream,
 }
 
@@ -230,6 +242,7 @@ pub(crate) struct Inkling2 {
     embed_norm: Vec<f32>,
     final_query: Vec<f32>,
     final_norm: Vec<f32>,
+    head_lora: Option<DenseLora>,
     cross_pass_queries: Vec<Vec<f32>>,
     layers: Vec<PhysicalLayer>,
     plan: Vec<ExecStep>,
@@ -266,6 +279,7 @@ impl Inkling2 {
         }
 
         let mut layers = Vec::with_capacity(cfg.num_layers);
+        let mut matched_loras = 0usize;
         for i in 0..cfg.num_layers {
             let lp = format!("{prefix}.layers.{i}");
             let is_sliding = cfg.is_sliding[i];
@@ -329,14 +343,51 @@ impl Inkling2 {
                 "attn.wq_du", "attn.wk_dv", "attn.wv_dv", "attn.wr_du",
                 "attn.gate_attn", "attn.attn_sink_proj", "attn.wo_ud", "mlp.gate",
             ].map(|s| format!("{lp}.{s}.weight"));
+            let q_dim = ac.num_heads * ac.head_dim;
+            let proj_dims = [
+                (q_dim, h), (kv_dim, h), (kv_dim, h), (ac.num_heads * ac.d_rel, h),
+                (q_dim, h), (ac.num_heads, h), (h, q_dim), (cfg.num_experts, h),
+            ];
+            let mut dense_loras: [Option<DenseLora>; 8] = std::array::from_fn(|_| None);
+            let mut moe_loras: [Option<MoeLora>; 3] = std::array::from_fn(|_| None);
+            if let Some(adapter) = c.lora() {
+                for (p, (k, &(od, id))) in proj_keys.iter().zip(&proj_dims).enumerate() {
+                    if let Some(d) = adapter.dense_for(k, od, id)? {
+                        dense_loras[p] = Some(d.clone());
+                        matched_loras += 1;
+                    }
+                }
+                for (mi, (tag, od, id)) in [
+                    ("w1", cfg.intermediate_size, h),
+                    ("w3", cfg.intermediate_size, h),
+                    ("w2", h, cfg.intermediate_size),
+                ].into_iter().enumerate() {
+                    if let Some(m_lora) = adapter.moe_for(&format!("{lp}.mlp.experts.{tag}"), cfg.num_experts, od, id)? {
+                        moe_loras[mi] = Some(m_lora.clone());
+                        matched_loras += 1;
+                    }
+                }
+            }
 
             layers.push(PhysicalLayer {
                 is_sliding, attn_cfg: ac, attn_res_query, mlp_res_query, q_norm, k_norm, v_norm, mlp_norm,
                 proj_keys, q_clip_scale, rel_clip_scale, rel_proj, k_sconv_w, k_sconv_dyn_key,
                 v_sconv_w, v_sconv_dyn_key, post_attn_sconv_w, post_mlp_sconv_w, controllers,
-                router_bias, w13_spec, w2_spec,
+                router_bias, w13_spec, w2_spec, dense_loras, moe_loras,
             });
         }
+        let head_base = format!("{prefix}.unembed");
+        let head_lora = if let Some(adapter) = c.lora() {
+            let hl = match adapter.dense_for(&format!("{head_base}.weight"), cfg.vocab_size, h)? {
+                Some(d) => Some(d.clone()),
+                None => adapter.dense_for("lm_head.weight", cfg.vocab_size, h)?.cloned(),
+            };
+            if hl.is_some() { matched_loras += 1; }
+            if matched_loras == 0 {
+                return Err("inkling2: lora adapter matched 0 linear or MoE modules".into());
+            }
+            hl
+        } else { None };
 
         let plan = cfg.schedule.plan();
         let mut caches: Vec<Option<LayerCache>> = vec![None; cfg.schedule.total_cache_layers()];
@@ -353,8 +404,8 @@ impl Inkling2 {
         }
         let caches = caches.into_iter().map(|s| s.ok_or_else(|| "inkling2: missing cache slot".to_owned())).collect::<Result<_, _>>()?;
         Ok(Self {
-            head_base: format!("{prefix}.unembed"), embed_base: format!("{prefix}.embed"),
-            cfg, embed_norm, final_query, final_norm, cross_pass_queries, layers, plan, caches,
+            head_base, embed_base: format!("{prefix}.embed"),
+            cfg, embed_norm, final_query, final_norm, head_lora, cross_pass_queries, layers, plan, caches,
             scratch: CpuScratch {
                 attn_res: AttnResScratch::default(), scores: Vec::with_capacity(1025),
                 rel_logits: Vec::with_capacity(1024), qkv_flat: vec![0.0; 3 * h],
@@ -444,6 +495,7 @@ impl Inkling2 {
         let table_offs: Vec<usize> = (0..self.cfg.num_layers).map(|_| tbl_l.alloc(slot_bytes)).collect();
         let table_buf = backend.alloc_shared(tbl_l.total_bytes())?;
 
+        let mut packer = LoraGpuPacker::new(c);
         let mut gpu_layers = Vec::with_capacity(self.cfg.num_layers);
         for (i, ((l, a), (w, k_dyn, v_dyn, controllers))) in self.layers.iter().zip(lay_aux).zip(resolved).enumerate() {
             if let (Some(o), Some(v)) = (a.0, &l.attn_res_query) { aux_buf.write_f32(o, v)?; }
@@ -457,15 +509,31 @@ impl Inkling2 {
                 (a.7, &l.rel_clip_scale), (a.8, &rel_t), (a.9, &l.k_sconv_w), (a.10, &l.v_sconv_w),
                 (a.11, &l.post_attn_sconv_w), (a.12, &l.post_mlp_sconv_w), (a.13, &l.router_bias),
             ] { aux_buf.write_f32(o, v)?; }
+            let (mut dloras, mut mloras) = ([None; 8], [None; 3]);
+            if let Some(adapter) = c.lora() {
+                for (dst, src) in dloras.iter_mut().zip(&l.dense_loras) {
+                    if let Some(d) = src { *dst = Some(packer.add_dense(adapter, d)?); }
+                }
+                for (dst, src) in mloras.iter_mut().zip(&l.moe_loras) {
+                    if let Some(ml) = src { *dst = Some(packer.add_moe(adapter, ml)?); }
+                }
+            }
             gpu_layers.push(InklingLayerGpu {
                 attn_res_q_off: a.0, mlp_res_q_off: a.1, q_norm_off: a.2, k_norm_off: a.3, v_norm_off: a.4,
                 mlp_norm_off: a.5, q_clip_off: a.6, rel_clip_off: a.7, rel_proj_t_off: a.8,
                 k_sconv_off: a.9, v_sconv_off: a.10, post_attn_sconv_off: a.11, post_mlp_sconv_off: a.12,
                 router_bias_off: a.13, table_off: table_offs[i],
                 w13_fmt: l.w13_spec.quant_format.expect("checked"), w2_fmt: l.w2_spec.quant_format.expect("checked"),
-                w, k_dyn, v_dyn, controllers,
+                w, dense_loras: dloras, moe_loras: mloras, k_dyn, v_dyn, controllers,
             });
         }
+        let head_lora = match (c.lora(), &self.head_lora) {
+            (Some(adapter), Some(hl)) => Some(packer.add_dense(adapter, hl)?),
+            _ => None,
+        };
+        let lora_tmp_slot_bytes = (GPU_MAX_TILE * packer.max_dense_rank.max(1) * 4 + 255) & !255;
+        let max_moe_r = packer.max_moe_rank;
+        let lora_buf = packer.finish(c, &*backend)?;
 
         let head_rows = lm_head.map_or(self.cfg.unpadded_vocab_size, |w| w.rows);
         let mut ar = ArenaLayout::default();
@@ -486,6 +554,9 @@ impl Inkling2 {
         let off_sel_slots = ar.alloc(GPU_MAX_TILE * self.cfg.top_k * std::mem::size_of::<PrimExpertSlot>());
         let (off_sel_weights, off_moe_act, off_mlp_out) = (ar.alloc_f32(GPU_MAX_TILE * self.cfg.top_k), ar.alloc_f32(GPU_MAX_TILE * self.cfg.top_k * self.cfg.intermediate_size), ar.alloc_f32(GPU_MAX_TILE * h));
         let (off_final_in, off_final_h, off_logits) = (ar.alloc_f32(h), ar.alloc_f32(h), ar.alloc_f32(head_rows));
+        let off_lora_tmp = ar.alloc(if lora_buf.is_some() { 6 * lora_tmp_slot_bytes } else { 256 });
+        let moe_h_floats = if max_moe_r > 0 { GPU_MAX_TILE * self.cfg.top_k * max_moe_r } else { 64 };
+        let (off_moe_h1, off_moe_h3, off_moe_h2) = (ar.alloc_f32(moe_h_floats), ar.alloc_f32(moe_h_floats), ar.alloc_f32(moe_h_floats));
         let arena = backend.alloc_private(ar.total_bytes())?;
 
         let mut io_l = ArenaLayout::default();
@@ -514,19 +585,20 @@ impl Inkling2 {
         let kv = DeviceKvPool::new(&*backend, c.kv_fp16(), kv_specs)?;
 
         self.device = Some(InklingDeviceState {
-            ring_slots, aux_buf, table_buf, arena, io_buf, conv_buf, kv, conv_offs,
+            ring_slots, aux_buf, lora_buf, lora_tmp_slot_bytes, table_buf, arena, io_buf, conv_buf, kv, conv_offs,
             final_query_off, final_norm_off, cross_pass_q_offs,
             off_hidden, off_blocks, off_pre_loop_h, off_pre_loop_blocks, off_prev_pass_h, off_prev_pass_blocks,
             off_msgs, off_qkv_raw, off_q_in, off_k_in, off_v_in, off_gate_cats, off_ctrl_downs, off_ctrl_fgs,
             off_mixed, off_q, off_k, off_v, off_rel, off_gate_attn, off_sink, off_k_dyn, off_v_dyn,
             off_attn_out, off_wo_out, off_residual, off_mlp_in, off_mlp_normed, off_router_logits,
             off_sel_slots, off_sel_weights, off_moe_act, off_mlp_out, off_final_in, off_final_h, off_logits,
+            off_lora_tmp, off_moe_h1, off_moe_h3, off_moe_h2,
             io_x_in, io_stop, io_misses, io_sel_ids, io_hidden_out, io_greedy_tiles, io_logits_out,
             layers: gpu_layers,
             expert_key_pairs: self.layers.iter().map(|l| [l.w13_spec.weight_key.clone(), l.w2_spec.weight_key.clone()]).collect(),
             last_gens: vec![(u64::MAX, u64::MAX); self.cfg.num_layers],
             slot_scratch: vec![PrimExpertSlot::default(); self.cfg.num_experts],
-            lm_head, ops: OpStream::with_capacity(self.plan.len() * 48 + 32),
+            lm_head, head_lora, ops: OpStream::with_capacity(self.plan.len() * 64 + 32),
         });
         Ok(true)
     }
@@ -547,9 +619,11 @@ impl Inkling2 {
         }
 
         const ARENA: u16 = 0; const IO: u16 = 1; const AUX: u16 = 2;
-        const TBL: u16 = 3; const CONV: u16 = 4; const KV0: u16 = 5;
+        const TBL: u16 = 3; const CONV: u16 = 4; const LORA: u16 = 5; const KV0: u16 = 6;
         let a = |off| BufRef::new(ARENA, off);
         let aux = |off| BufRef::new(AUX, off);
+        let lora_tmp = a(dev.off_lora_tmp);
+        let tmp_slot = dev.lora_tmp_slot_bytes;
         let ops = &mut dev.ops;
         ops.clear();
         ops.vec(mh, VecOp::Copy, 0, BufRef::new(IO, dev.io_x_in), BufRef::NONE, a(dev.off_hidden));
@@ -559,28 +633,11 @@ impl Inkling2 {
         let mut router_op_idx = vec![0usize; self.plan.len()];
 
         for (step_idx, &step) in self.plan.iter().enumerate() {
-            if step.captures_pre_loop {
-                ops.vec(mh, VecOp::Copy, 0, a(dev.off_hidden), BufRef::NONE, a(dev.off_pre_loop_h));
-                for b in 0..n_blocks {
-                    ops.vec(mh, VecOp::Copy, 0, a(dev.off_blocks + b * block_stride_b), BufRef::NONE, a(dev.off_pre_loop_blocks + b * block_stride_b));
-                }
-                pre_blocks = n_blocks;
-                ops.barrier();
-            } else if step.starts_repeat_pass {
-                let skip = (pre_blocks + 1).min(n_blocks);
-                prev_blocks = n_blocks.saturating_sub(skip);
-                for b in 0..prev_blocks {
-                    ops.vec(mh, VecOp::Copy, 0, a(dev.off_blocks + (skip + b) * block_stride_b), BufRef::NONE, a(dev.off_prev_pass_blocks + b * block_stride_b));
-                }
-                ops.vec(mh, VecOp::Copy, 0, a(dev.off_hidden), BufRef::NONE, a(dev.off_prev_pass_h));
-                ops.barrier();
-                ops.vec(mh, VecOp::Copy, 0, a(dev.off_pre_loop_h), BufRef::NONE, a(dev.off_hidden));
-                for b in 0..pre_blocks {
-                    ops.vec(mh, VecOp::Copy, 0, a(dev.off_pre_loop_blocks + b * block_stride_b), BufRef::NONE, a(dev.off_blocks + b * block_stride_b));
-                }
-                n_blocks = pre_blocks;
-                ops.barrier();
-            }
+            emit_loop_transition(
+                ops, step, mh, block_stride_b, &mut n_blocks, &mut pre_blocks, &mut prev_blocks,
+                a(dev.off_hidden), a(dev.off_blocks), a(dev.off_pre_loop_h),
+                a(dev.off_pre_loop_blocks), a(dev.off_prev_pass_h), a(dev.off_prev_pass_blocks),
+            );
 
             let (pl, gl) = (&self.layers[step.physical_layer], dev.layers[step.physical_layer]);
             let (ac, conv_off) = (pl.attn_cfg, dev.conv_offs[step.cache_layer]);
@@ -640,6 +697,14 @@ impl Inkling2 {
                 ops.linear(m, v_in, a(dev.off_v_dyn), vd);
             }
             ops.barrier();
+            emit_dense_lora_group(ops, m, LORA, lora_tmp, tmp_slot, &[
+                (q_in, a(dev.off_q), gl.dense_loras[0]),
+                (k_in, a(dev.off_k), gl.dense_loras[1]),
+                (v_in, a(dev.off_v), gl.dense_loras[2]),
+                (q_in, a(dev.off_rel), gl.dense_loras[3]),
+                (q_in, a(dev.off_gate_attn), gl.dense_loras[4]),
+                (q_in, a(dev.off_sink), gl.dense_loras[5]),
+            ]);
 
             let (log_nf, log_al) = if pl.is_sliding { (0.0, 0.0) } else { (self.cfg.log_scaling_n_floor, self.cfg.log_scaling_alpha) };
             let is_dyn = gl.k_dyn.is_some();
@@ -660,6 +725,7 @@ impl Inkling2 {
 
             ops.linear(m, a(dev.off_attn_out), a(dev.off_wo_out), gl.w[6]);
             ops.barrier();
+            emit_dense_lora_group(ops, m, LORA, lora_tmp, tmp_slot, &[(a(dev.off_attn_out), a(dev.off_wo_out), gl.dense_loras[6])]);
             ops.conv1d(m, h, self.cfg.conv_kernel, 1, start_pos, false, 0, dev.ring_slots, a(dev.off_wo_out), aux(gl.post_attn_sconv_off), BufRef::NONE, BufRef::new(CONV, conv_off.pa_ring));
             ops.barrier();
 
@@ -684,29 +750,17 @@ impl Inkling2 {
 
             ops.linear(m, a(dev.off_mlp_normed), a(dev.off_router_logits), gl.w[7]);
             ops.barrier();
+            emit_dense_lora_group(ops, m, LORA, lora_tmp, tmp_slot, &[(a(dev.off_mlp_normed), a(dev.off_router_logits), gl.dense_loras[7])]);
             router_op_idx[step_idx] = ops.len();
-            ops.push(PrimOp::RouterTopK {
-                tokens: m as u32, num_experts: self.cfg.num_experts as u32, top_k: self.cfg.top_k as u32,
-                layer_id: step_idx as u32, max_misses: MAX_MISSES as u32, route_scale: self.cfg.route_scale,
-                logits: a(dev.off_router_logits), bias: aux(gl.router_bias_off), table: BufRef::new(TBL, gl.table_off),
-                selected: a(dev.off_sel_slots), weights: a(dev.off_sel_weights),
-                selected_ids: BufRef::new(IO, dev.io_sel_ids + step_idx * m * self.cfg.top_k * 4),
-                miss_buf: BufRef::new(IO, dev.io_misses),
-            });
-            ops.barrier();
-            ops.push(PrimOp::MoeW13Act {
-                tokens: m as u32, top_k: self.cfg.top_k as u32, hidden: h as u32, inter: self.cfg.intermediate_size as u32,
-                act_mode: MoeActMode::SiTuInterleaved, flags: PRIM_FLAG_BF16_ROUND, format: gl.w13_fmt,
-                beta_gate: self.cfg.mlp_gate_softcap, beta_up: self.cfg.mlp_up_softcap,
-                selected: a(dev.off_sel_slots), x_in: a(dev.off_mlp_normed), act_out: a(dev.off_moe_act),
-            });
-            ops.barrier();
-            ops.push(PrimOp::MoeW2Combine {
-                tokens: m as u32, top_k: self.cfg.top_k as u32, hidden: h as u32, inter: self.cfg.intermediate_size as u32,
-                flags: PRIM_FLAG_BF16_ROUND, format: gl.w2_fmt,
-                selected: a(dev.off_sel_slots), weights: a(dev.off_sel_weights), act_in: a(dev.off_moe_act), out: a(dev.off_mlp_out),
-            });
-            ops.barrier();
+            emit_moe_step(
+                ops, &self.cfg, m, step_idx, gl, LORA,
+                a(dev.off_router_logits), aux(gl.router_bias_off), BufRef::new(TBL, gl.table_off),
+                a(dev.off_sel_slots), a(dev.off_sel_weights),
+                BufRef::new(IO, dev.io_sel_ids + step_idx * m * self.cfg.top_k * 4),
+                BufRef::new(IO, dev.io_misses), a(dev.off_mlp_normed),
+                a(dev.off_moe_h1), a(dev.off_moe_h3), a(dev.off_moe_h2),
+                a(dev.off_moe_act), a(dev.off_mlp_out),
+            );
             ops.conv1d(m, h, self.cfg.conv_kernel, 1, start_pos, false, 0, dev.ring_slots, a(dev.off_mlp_out), aux(gl.post_mlp_sconv_off), BufRef::NONE, BufRef::new(CONV, conv_off.pm_ring));
             ops.barrier();
             ops.vec(mh, VecOp::Add, PRIM_FLAG_BF16_ROUND, a(dev.off_residual), a(dev.off_mlp_out), a(dev.off_hidden));
@@ -720,59 +774,10 @@ impl Inkling2 {
         let final_out = if run_head { a(dev.off_final_h) } else { BufRef::new(IO, dev.io_hidden_out) };
         ops.rms_norm(1, h, NormMode::Weighted, PRIM_FLAG_BF16_ROUND, eps, a(dev.off_final_in), aux(dev.final_norm_off), final_out);
         if let (true, Some(hw)) = (run_head, dev.lm_head) {
-            emit_device_head(ops, req, hw, self.cfg.unpadded_vocab_size, 1.0, self.cfg.final_logit_softcapping, a(dev.off_final_h), a(dev.off_logits), BufRef::new(IO, dev.io_logits_out), BufRef::new(IO, dev.io_greedy_tiles));
+            emit_device_head(ops, req, hw, dev.head_lora.map(|hl| (hl, LORA, lora_tmp)), self.cfg.unpadded_vocab_size, 1.0, self.cfg.final_logit_softcapping, a(dev.off_final_h), a(dev.off_logits), BufRef::new(IO, dev.io_logits_out), BufRef::new(IO, dev.io_greedy_tiles));
         }
 
-        let specs: Vec<_> = self.layers.iter().map(|l| (&l.w13_spec, &l.w2_spec)).collect();
-        let mut resume_op = 0usize;
-        for _ in 0..=self.plan.len() * 2 + 8 {
-            if crate::interrupted() { return Err("interrupted".into()); }
-            for (li, pl) in self.layers.iter().enumerate() {
-                let gens = c.expert_key_generations(&pl.w13_spec.weight_key, &pl.w2_spec.weight_key).unwrap_or((0, 0));
-                if dev.last_gens[li] != gens {
-                    c.fill_expert_slots(&pl.w13_spec, &pl.w2_spec, &mut dev.slot_scratch);
-                    dev.table_buf.write_slots(dev.layers[li].table_off, &dev.slot_scratch)?;
-                    dev.last_gens[li] = gens;
-                }
-            }
-            dev.io_buf.write_u32(dev.io_stop, 0)?;
-            dev.io_buf.write_u32(dev.io_misses, 0)?;
-
-            let slabs = c.expert_slab_refs();
-            let mut bufs: Vec<&DeviceBuf> = Vec::with_capacity(5 + dev.kv.bufs.len());
-            bufs.extend([&dev.arena, &dev.io_buf, &dev.aux_buf, &dev.table_buf, &dev.conv_buf]);
-            bufs.extend(dev.kv.bufs.iter());
-            backend.exec(&bufs, &slabs, BufRef::new(IO, dev.io_stop), &dev.ops.as_slice()[resume_op..])?;
-
-            if dev.io_buf.read_u32(dev.io_stop)? == 0 {
-                let stride = m * self.cfg.top_k;
-                let all_ids = dev.io_buf.read_u32_slice(dev.io_sel_ids, self.plan.len() * stride)?;
-                let pairs = &dev.expert_key_pairs;
-                c.touch_stacked_experts_batch(self.plan.iter().enumerate().map(|(si, st)| {
-                    (&pairs[st.physical_layer], &all_ids[si * stride..(si + 1) * stride])
-                }))?;
-                return read_device_head(&dev.io_buf, req, run_head, self.cfg.unpadded_vocab_size, h, (dev.io_hidden_out, dev.io_logits_out, dev.io_greedy_tiles));
-            }
-
-            let raw_cnt = (dev.io_buf.read_u32(dev.io_misses)? as usize).min(MAX_MISSES);
-            let mut min_step = self.plan.len();
-            let mut misses = Vec::with_capacity(raw_cnt);
-            for packed in dev.io_buf.read_u32_slice(dev.io_misses + 4, raw_cnt)? {
-                let (st, eid) = ((packed >> 16) as usize, (packed & 0xffff) as usize);
-                if st < self.plan.len() && eid < self.cfg.num_experts {
-                    min_step = min_step.min(st);
-                    misses.push((self.plan[st].physical_layer, eid));
-                }
-            }
-            misses.sort_unstable();
-            misses.dedup();
-            if misses.is_empty() || min_step >= self.plan.len() {
-                return Err("inkling2: GPU stop flag set without recorded expert misses".into());
-            }
-            c.resolve_stacked_expert_misses(&misses, &specs)?;
-            resume_op = router_op_idx[min_step];
-        }
-        Err("inkling2: exceeded maximum MoE miss replay iterations (increase --expert-cache-mib)".into())
+        exec_device_with_miss_replay(&self.cfg, &self.layers, &self.plan, dev, c, &*backend, m, &router_op_idx, req, run_head)
     }
 
     fn forward_tile_cpu(&mut self, c: &Checkpoint, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>, String> {
@@ -799,105 +804,19 @@ impl Inkling2 {
                 (hiddens, block_states) = (pre_h.clone(), pre_b.clone());
             }
 
-            let (layer, block_res) = (&self.layers[step.physical_layer], hiddens.clone());
-            let messages: Option<Vec<Vec<f32>>> = (step.phase == LoopPhase::LoopRepeatPass).then(|| {
+            let layer = &self.layers[step.physical_layer];
+            let block_res = hiddens.clone();
+            let messages = (step.phase == LoopPhase::LoopRepeatPass).then(|| {
                 let rel = step.loop_rel_idx.ok_or("missing loop_rel_idx")?;
                 (0..m).map(|t| {
                     let mut flat = vec![0.0; 4 * h];
                     block_attn_res_into(&prev_b[t], &prev_h[t], &self.cross_pass_queries[rel], 4, eps, &mut self.scratch.attn_res, &mut flat)?;
                     Ok(flat)
-                }).collect::<Result<_, String>>()
+                }).collect::<Result<Vec<_>, String>>()
             }).transpose()?;
 
-            let (mut q_raws, mut k_raws, mut v_raws) = (vec![vec![0.0; h]; m], vec![vec![0.0; h]; m], vec![vec![0.0; h]; m]);
-            for t in 0..m {
-                match (&layer.attn_res_query, layer.is_sliding) {
-                    (Some(q), true) => {
-                        block_attn_res_into(&block_states[t], &hiddens[t], q, 1, eps, &mut self.scratch.attn_res, &mut q_raws[t])?;
-                        k_raws[t].copy_from_slice(&q_raws[t]);
-                        v_raws[t].copy_from_slice(&q_raws[t]);
-                    }
-                    (Some(q), false) => {
-                        block_attn_res_into(&block_states[t], &hiddens[t], q, 3, eps, &mut self.scratch.attn_res, &mut self.scratch.qkv_flat)?;
-                        q_raws[t].copy_from_slice(&self.scratch.qkv_flat[..h]);
-                        k_raws[t].copy_from_slice(&self.scratch.qkv_flat[h..2 * h]);
-                        v_raws[t].copy_from_slice(&self.scratch.qkv_flat[2 * h..3 * h]);
-                    }
-                    (None, _) => {
-                        q_raws[t].copy_from_slice(&hiddens[t]);
-                        k_raws[t].copy_from_slice(&hiddens[t]);
-                        v_raws[t].copy_from_slice(&hiddens[t]);
-                    }
-                }
-            }
-
-            if let (Some(msgs), Some(ctrls)) = (&messages, &layer.controllers) {
-                cpu_apply_msg_gates(c, eps, [&mut q_raws, &mut k_raws, &mut v_raws], msgs, 0, &ctrls[..3])?;
-            }
-            let (mut q_ins, mut k_ins, mut v_ins) = (vec![vec![0.0; h]; m], vec![vec![0.0; h]; m], vec![vec![0.0; h]; m]);
-            let kn = layer.k_norm.as_deref().unwrap_or(&layer.q_norm);
-            let vn = layer.v_norm.as_deref().unwrap_or(&layer.q_norm);
-            for t in 0..m {
-                rms_norm_weighted(&q_raws[t], &layer.q_norm, eps, &mut q_ins[t])?;
-                rms_norm_weighted(&k_raws[t], kn, eps, &mut k_ins[t])?;
-                rms_norm_weighted(&v_raws[t], vn, eps, &mut v_ins[t])?;
-                bf16_round_in_place(&mut q_ins[t]);
-                bf16_round_in_place(&mut k_ins[t]);
-                bf16_round_in_place(&mut v_ins[t]);
-            }
-
-            let mut jobs: Vec<(&str, &[f32])> = Vec::with_capacity(8 * m);
-            for (ki, ins) in [(0, &q_ins), (1, &k_ins), (2, &v_ins), (3, &q_ins), (4, &q_ins), (5, &q_ins)] {
-                for x in ins { jobs.push((&layer.proj_keys[ki], x)); }
-            }
-            if let (Some(kd), Some(vd)) = (&layer.k_sconv_dyn_key, &layer.v_sconv_dyn_key) {
-                for x in &k_ins { jobs.push((kd, x)); }
-                for x in &v_ins { jobs.push((vd, x)); }
-            }
-            let mut projs = c.project_exact_many(&jobs)?;
-            let mut cur = 0;
-            let mut take_m = || { let s: Vec<_> = projs[cur..cur + m].iter_mut().map(std::mem::take).collect(); cur += m; s };
-            let (mut q_all, mut k_all, mut v_all, mut rel_all, gate_all, sink_all) = (take_m(), take_m(), take_m(), take_m(), take_m(), take_m());
-            let (k_dyn, v_dyn) = if layer.k_sconv_dyn_key.is_some() { (Some(take_m()), Some(take_m())) } else { (None, None) };
-
-            let ac = layer.attn_cfg;
-            let mut gated = Vec::with_capacity(m);
             let cache = &mut self.caches[step.cache_layer];
-            for t in 0..m {
-                let pos = start_pos + t;
-                let tau = if layer.is_sliding { 1.0 } else { log_scale_factor(pos, self.cfg.log_scaling_n_floor, self.cfg.log_scaling_alpha) };
-                for (vec, sc, d, clip) in [(&mut q_all[t], &layer.q_clip_scale, ac.head_dim, self.cfg.qk_l2_clip), (&mut rel_all[t], &layer.rel_clip_scale, ac.d_rel, self.cfg.rel_l2_clip)] {
-                    for head in 0..ac.num_heads {
-                        let sl = &mut vec[head * d..(head + 1) * d];
-                        scaled_l2_clip_in_place(sl, &sc[head * d..(head + 1) * d], clip)?;
-                        bf16_round_in_place(sl);
-                        if tau != 1.0 { for v in sl.iter_mut() { *v *= tau; } bf16_round_in_place(sl); }
-                    }
-                }
-                if let (Some(kda), Some(vda)) = (&k_dyn, &v_dyn) {
-                    cache.k_conv.step_dynamic_residual(&mut k_all[t], &layer.k_sconv_w, &kda[t], ac.num_kv_heads)?;
-                    cache.v_conv.step_dynamic_residual(&mut v_all[t], &layer.v_sconv_w, &vda[t], ac.num_kv_heads)?;
-                } else {
-                    cache.k_conv.step_static_residual(&mut k_all[t], &layer.k_sconv_w)?;
-                    cache.v_conv.step_static_residual(&mut v_all[t], &layer.v_sconv_w)?;
-                }
-                bf16_round_in_place(&mut k_all[t]);
-                bf16_round_in_place(&mut v_all[t]);
-                for kh in 0..ac.num_kv_heads {
-                    let (ks, vs) = (&mut k_all[t][kh * ac.head_dim..(kh + 1) * ac.head_dim], &mut v_all[t][kh * ac.head_dim..(kh + 1) * ac.head_dim]);
-                    l2_clip_in_place(ks, self.cfg.qk_l2_clip); bf16_round_in_place(ks);
-                    rms_norm_unweighted_in_place(vs, eps); bf16_round_in_place(vs);
-                }
-                let mut out_t = vec![0.0; ac.num_heads * ac.head_dim];
-                cache.kv.step_into(pos, &q_all[t], &k_all[t], &v_all[t], Some(RelBiasInput { states: &rel_all[t], proj: &layer.rel_proj }), Some(&sink_all[t]), &mut self.scratch.scores, &mut self.scratch.rel_logits, &mut out_t)?;
-                bf16_round_in_place(&mut out_t);
-                for (a, &g) in out_t.iter_mut().zip(&gate_all[t]) { *a *= sigmoid(g); }
-                bf16_round_in_place(&mut out_t);
-                gated.push(out_t);
-            }
-
-            let wo_jobs: Vec<(&str, &[f32])> = gated.iter().map(|g| (layer.proj_keys[6].as_str(), g.as_slice())).collect();
-            let mut attn_projs = c.project_exact_many(&wo_jobs)?;
+            let mut attn_projs = cpu_attn_step(c, &self.cfg, layer, cache, &mut self.scratch, &block_states, &hiddens, messages.as_deref(), start_pos)?;
             let mut residuals = Vec::with_capacity(m);
             for t in 0..m {
                 cache.post_attn_conv.step_static_residual(&mut attn_projs[t], &layer.post_attn_sconv_w)?;
@@ -918,40 +837,7 @@ impl Inkling2 {
             if let (Some(msgs), Some(ctrls)) = (&messages, &layer.controllers) {
                 cpu_apply_msg_gates(c, eps, [&mut mlp_ins], msgs, 3, &ctrls[3..4])?;
             }
-            let mut mlp_normed = vec![vec![0.0; h]; m];
-            for t in 0..m {
-                rms_norm_weighted(&mlp_ins[t], &layer.mlp_norm, eps, &mut mlp_normed[t])?;
-                bf16_round_in_place(&mut mlp_normed[t]);
-            }
-
-            let r_jobs: Vec<(&str, &[f32])> = mlp_normed.iter().map(|x| (layer.proj_keys[7].as_str(), x.as_slice())).collect();
-            let mut assignments = Vec::with_capacity(m * self.cfg.top_k);
-            for (t, logits) in c.project_exact_many(&r_jobs)?.iter().enumerate() {
-                for (eid, w) in route_biased_sigmoid(logits, &layer.router_bias, self.cfg.top_k, self.cfg.route_scale)? {
-                    assignments.push((eid, t, w));
-                }
-            }
-            assignments.sort_unstable_by_key(|&(eid, t, _)| (eid, t));
-            let mut last_eid = usize::MAX;
-            for &(eid, _, _) in &assignments {
-                if eid != last_eid {
-                    c.prefetch_stacked_quant_expert(&layer.w13_spec, eid)?;
-                    c.prefetch_stacked_quant_expert(&layer.w2_spec, eid)?;
-                    last_eid = eid;
-                }
-            }
-            let w13_jobs: Vec<(usize, &[f32])> = assignments.iter().map(|&(eid, t, _)| (eid, mlp_normed[t].as_slice())).collect();
-            let acts: Vec<Vec<f32>> = c.project_stacked_experts(&layer.w13_spec, &w13_jobs)?.iter().map(|gu| {
-                let mut act = vec![0.0; self.cfg.intermediate_size];
-                apply_situ_glu_interleaved(gu, self.cfg.mlp_gate_softcap, self.cfg.mlp_up_softcap, &mut act)?;
-                bf16_round_in_place(&mut act);
-                Ok(act)
-            }).collect::<Result<_, String>>()?;
-            let w2_jobs: Vec<(usize, &[f32])> = assignments.iter().zip(&acts).map(|(&(eid, _, _), a)| (eid, a.as_slice())).collect();
-            let mut mlp_outs = vec![vec![0.0; h]; m];
-            for (&(_, t, w), eout) in assignments.iter().zip(&c.project_stacked_experts(&layer.w2_spec, &w2_jobs)?) {
-                axpy_f32(&mut mlp_outs[t], eout, w);
-            }
+            let mut mlp_outs = cpu_moe_step(c, &self.cfg, layer, &mlp_ins)?;
             for t in 0..m {
                 bf16_round_in_place(&mut mlp_outs[t]);
                 cache.post_mlp_conv.step_static_residual(&mut mlp_outs[t], &layer.post_mlp_sconv_w)?;
@@ -967,6 +853,311 @@ impl Inkling2 {
         bf16_round_in_place(&mut final_h);
         Ok(final_h)
     }
+}
+
+/// Emit pre-loop capture or repeat-pass rewind copies for looped Inkling-2 layers.
+#[allow(clippy::too_many_arguments)]
+fn emit_loop_transition(
+    ops: &mut OpStream, step: ExecStep, mh: usize, block_stride_b: usize,
+    n_blocks: &mut usize, pre_blocks: &mut usize, prev_blocks: &mut usize,
+    hidden: BufRef, blocks: BufRef, pre_h: BufRef, pre_b: BufRef, prev_h: BufRef, prev_b: BufRef,
+) {
+    if step.captures_pre_loop {
+        ops.vec(mh, VecOp::Copy, 0, hidden, BufRef::NONE, pre_h);
+        for b in 0..*n_blocks {
+            ops.vec(mh, VecOp::Copy, 0, blocks.add_bytes(b * block_stride_b), BufRef::NONE, pre_b.add_bytes(b * block_stride_b));
+        }
+        *pre_blocks = *n_blocks;
+        ops.barrier();
+    } else if step.starts_repeat_pass {
+        let skip = (*pre_blocks + 1).min(*n_blocks);
+        *prev_blocks = n_blocks.saturating_sub(skip);
+        for b in 0..*prev_blocks {
+            ops.vec(mh, VecOp::Copy, 0, blocks.add_bytes((skip + b) * block_stride_b), BufRef::NONE, prev_b.add_bytes(b * block_stride_b));
+        }
+        ops.vec(mh, VecOp::Copy, 0, hidden, BufRef::NONE, prev_h);
+        ops.barrier();
+        ops.vec(mh, VecOp::Copy, 0, pre_h, BufRef::NONE, hidden);
+        for b in 0..*pre_blocks {
+            ops.vec(mh, VecOp::Copy, 0, pre_b.add_bytes(b * block_stride_b), BufRef::NONE, blocks.add_bytes(b * block_stride_b));
+        }
+        *n_blocks = *pre_blocks;
+        ops.barrier();
+    }
+}
+
+/// Emit GPU router + indirect SLRU MoE (`w13` + optional fused LoRA + `w2` + optional LoRA).
+#[allow(clippy::too_many_arguments)]
+fn emit_moe_step(
+    ops: &mut OpStream, cfg: &Inkling2Config, m: usize, step_idx: usize, gl: InklingLayerGpu,
+    lora_idx: u16, router_logits: BufRef, router_bias: BufRef, table: BufRef,
+    sel_slots: BufRef, sel_weights: BufRef, sel_ids: BufRef, misses: BufRef,
+    mlp_normed: BufRef, h1_buf: BufRef, h3_buf: BufRef, h2_buf: BufRef,
+    moe_act: BufRef, mlp_out: BufRef,
+) {
+    let (h, inter, tk) = (cfg.hidden_size, cfg.intermediate_size, cfg.top_k);
+    ops.push(PrimOp::RouterTopK {
+        tokens: m as u32, num_experts: cfg.num_experts as u32, top_k: tk as u32,
+        layer_id: step_idx as u32, max_misses: MAX_MISSES as u32, route_scale: cfg.route_scale,
+        logits: router_logits, bias: router_bias, table, selected: sel_slots,
+        weights: sel_weights, selected_ids: sel_ids, miss_buf: misses,
+    });
+    ops.barrier();
+    let mut w13_lora = MoeW13Lora::NONE;
+    if let Some(m1) = gl.moe_loras[0] {
+        ops.moe_lora_a(m, tk, h, m1.rank, m1.shared_a, false, mlp_normed, sel_ids, BufRef::new(lora_idx, m1.a_off), h1_buf);
+        w13_lora.w1_rank = m1.rank as u32;
+        w13_lora.w1_scale = m1.scale;
+        w13_lora.flags |= u32::from(m1.shared_a) | (u32::from(m1.shared_b) << 1);
+        w13_lora.selected_ids = sel_ids;
+        w13_lora.h1 = h1_buf;
+        w13_lora.w1_b = BufRef::new(lora_idx, m1.b_off);
+    }
+    if let Some(m3) = gl.moe_loras[1] {
+        ops.moe_lora_a(m, tk, h, m3.rank, m3.shared_a, false, mlp_normed, sel_ids, BufRef::new(lora_idx, m3.a_off), h3_buf);
+        w13_lora.w3_rank = m3.rank as u32;
+        w13_lora.w3_scale = m3.scale;
+        w13_lora.flags |= (u32::from(m3.shared_a) << 2) | (u32::from(m3.shared_b) << 3);
+        w13_lora.selected_ids = sel_ids;
+        w13_lora.h3 = h3_buf;
+        w13_lora.w3_b = BufRef::new(lora_idx, m3.b_off);
+    }
+    if gl.moe_loras[0].is_some() || gl.moe_loras[1].is_some() { ops.barrier(); }
+    ops.push(PrimOp::MoeW13Act {
+        tokens: m as u32, top_k: tk as u32, hidden: h as u32, inter: inter as u32,
+        act_mode: MoeActMode::SiTuInterleaved, flags: PRIM_FLAG_BF16_ROUND, format: gl.w13_fmt,
+        beta_gate: cfg.mlp_gate_softcap, beta_up: cfg.mlp_up_softcap,
+        selected: sel_slots, x_in: mlp_normed, act_out: moe_act, lora: w13_lora,
+    });
+    ops.barrier();
+    if let Some(m2) = gl.moe_loras[2] {
+        ops.push(PrimOp::MoeW2Combine {
+            tokens: m as u32, top_k: tk as u32, hidden: h as u32, inter: inter as u32,
+            flags: 0, format: gl.w2_fmt, selected: sel_slots, weights: sel_weights, act_in: moe_act, out: mlp_out,
+        });
+        ops.moe_lora_a(m, tk, inter, m2.rank, m2.shared_a, true, moe_act, sel_ids, BufRef::new(lora_idx, m2.a_off), h2_buf);
+        ops.barrier();
+        ops.moe_lora_w2_add(m, tk, h, m2.rank, m2.shared_b, PRIM_FLAG_BF16_ROUND, m2.scale, sel_weights, sel_ids, h2_buf, BufRef::new(lora_idx, m2.b_off), mlp_out);
+    } else {
+        ops.push(PrimOp::MoeW2Combine {
+            tokens: m as u32, top_k: tk as u32, hidden: h as u32, inter: inter as u32,
+            flags: PRIM_FLAG_BF16_ROUND, format: gl.w2_fmt, selected: sel_slots, weights: sel_weights, act_in: moe_act, out: mlp_out,
+        });
+    }
+    ops.barrier();
+}
+
+/// Execute the compiled Inkling-2 device tape, resolving SLRU MoE slab misses on demand.
+#[allow(clippy::too_many_arguments)]
+fn exec_device_with_miss_replay(
+    cfg: &Inkling2Config, layers: &[PhysicalLayer], plan: &[ExecStep],
+    dev: &mut InklingDeviceState, c: &Checkpoint, backend: &dyn crate::backend::ComputeBackend,
+    m: usize, router_op_idx: &[usize], req: HeadReq, run_head: bool,
+) -> Result<TileOut, String> {
+    const IO: u16 = 1;
+    let specs: Vec<_> = layers.iter().map(|l| (&l.w13_spec, &l.w2_spec)).collect();
+    let mut resume_op = 0usize;
+    for _ in 0..=plan.len() * 2 + 8 {
+        if crate::interrupted() { return Err("interrupted".into()); }
+        for (li, pl) in layers.iter().enumerate() {
+            let gens = c.expert_key_generations(&pl.w13_spec.weight_key, &pl.w2_spec.weight_key).unwrap_or((0, 0));
+            if dev.last_gens[li] != gens {
+                c.fill_expert_slots(&pl.w13_spec, &pl.w2_spec, &mut dev.slot_scratch);
+                dev.table_buf.write_slots(dev.layers[li].table_off, &dev.slot_scratch)?;
+                dev.last_gens[li] = gens;
+            }
+        }
+        dev.io_buf.write_u32(dev.io_stop, 0)?;
+        dev.io_buf.write_u32(dev.io_misses, 0)?;
+
+        let slabs = c.expert_slab_refs();
+        let lora_ref: &DeviceBuf = dev.lora_buf.as_deref().unwrap_or(&dev.aux_buf);
+        let mut bufs: Vec<&DeviceBuf> = Vec::with_capacity(6 + dev.kv.bufs.len());
+        bufs.extend([&dev.arena, &dev.io_buf, &dev.aux_buf, &dev.table_buf, &dev.conv_buf, lora_ref]);
+        bufs.extend(dev.kv.bufs.iter());
+        backend.exec(&bufs, &slabs, BufRef::new(IO, dev.io_stop), &dev.ops.as_slice()[resume_op..])?;
+
+        if dev.io_buf.read_u32(dev.io_stop)? == 0 {
+            let stride = m * cfg.top_k;
+            let all_ids = dev.io_buf.read_u32_slice(dev.io_sel_ids, plan.len() * stride)?;
+            let pairs = &dev.expert_key_pairs;
+            c.touch_stacked_experts_batch(plan.iter().enumerate().map(|(si, st)| {
+                (&pairs[st.physical_layer], &all_ids[si * stride..(si + 1) * stride])
+            }))?;
+            return read_device_head(&dev.io_buf, req, run_head, cfg.unpadded_vocab_size, cfg.hidden_size, (dev.io_hidden_out, dev.io_logits_out, dev.io_greedy_tiles));
+        }
+
+        let raw_cnt = (dev.io_buf.read_u32(dev.io_misses)? as usize).min(MAX_MISSES);
+        let mut min_step = plan.len();
+        let mut misses = Vec::with_capacity(raw_cnt);
+        for packed in dev.io_buf.read_u32_slice(dev.io_misses + 4, raw_cnt)? {
+            let (st, eid) = ((packed >> 16) as usize, (packed & 0xffff) as usize);
+            if st < plan.len() && eid < cfg.num_experts {
+                min_step = min_step.min(st);
+                misses.push((plan[st].physical_layer, eid));
+            }
+        }
+        misses.sort_unstable();
+        misses.dedup();
+        if misses.is_empty() || min_step >= plan.len() {
+            return Err("inkling2: GPU stop flag set without recorded expert misses".into());
+        }
+        c.resolve_stacked_expert_misses(&misses, &specs)?;
+        resume_op = router_op_idx[min_step];
+    }
+    Err("inkling2: exceeded maximum MoE miss replay iterations (increase --expert-cache-mib)".into())
+}
+
+/// CPU reference attention step (AttnRes + optional msg gates + norms + projections + conv + GQA + Wo).
+#[allow(clippy::too_many_arguments)]
+fn cpu_attn_step(
+    c: &Checkpoint, cfg: &Inkling2Config, layer: &PhysicalLayer, cache: &mut LayerCache,
+    scratch: &mut CpuScratch, block_states: &[Vec<Vec<f32>>], hiddens: &[Vec<f32>],
+    messages: Option<&[Vec<f32>]>, start_pos: usize,
+) -> Result<Vec<Vec<f32>>, String> {
+    let (m, h, eps) = (hiddens.len(), cfg.hidden_size, cfg.rms_eps);
+    let (mut q_raws, mut k_raws, mut v_raws) = (vec![vec![0.0; h]; m], vec![vec![0.0; h]; m], vec![vec![0.0; h]; m]);
+    for t in 0..m {
+        match (&layer.attn_res_query, layer.is_sliding) {
+            (Some(q), true) => {
+                block_attn_res_into(&block_states[t], &hiddens[t], q, 1, eps, &mut scratch.attn_res, &mut q_raws[t])?;
+                k_raws[t].copy_from_slice(&q_raws[t]);
+                v_raws[t].copy_from_slice(&q_raws[t]);
+            }
+            (Some(q), false) => {
+                block_attn_res_into(&block_states[t], &hiddens[t], q, 3, eps, &mut scratch.attn_res, &mut scratch.qkv_flat)?;
+                q_raws[t].copy_from_slice(&scratch.qkv_flat[..h]);
+                k_raws[t].copy_from_slice(&scratch.qkv_flat[h..2 * h]);
+                v_raws[t].copy_from_slice(&scratch.qkv_flat[2 * h..3 * h]);
+            }
+            (None, _) => {
+                q_raws[t].copy_from_slice(&hiddens[t]);
+                k_raws[t].copy_from_slice(&hiddens[t]);
+                v_raws[t].copy_from_slice(&hiddens[t]);
+            }
+        }
+    }
+    if let (Some(msgs), Some(ctrls)) = (messages, &layer.controllers) {
+        cpu_apply_msg_gates(c, eps, [&mut q_raws, &mut k_raws, &mut v_raws], msgs, 0, &ctrls[..3])?;
+    }
+    let (mut q_ins, mut k_ins, mut v_ins) = (vec![vec![0.0; h]; m], vec![vec![0.0; h]; m], vec![vec![0.0; h]; m]);
+    let kn = layer.k_norm.as_deref().unwrap_or(&layer.q_norm);
+    let vn = layer.v_norm.as_deref().unwrap_or(&layer.q_norm);
+    for t in 0..m {
+        rms_norm_weighted(&q_raws[t], &layer.q_norm, eps, &mut q_ins[t])?;
+        rms_norm_weighted(&k_raws[t], kn, eps, &mut k_ins[t])?;
+        rms_norm_weighted(&v_raws[t], vn, eps, &mut v_ins[t])?;
+        bf16_round_in_place(&mut q_ins[t]);
+        bf16_round_in_place(&mut k_ins[t]);
+        bf16_round_in_place(&mut v_ins[t]);
+    }
+    let mut jobs: Vec<(&str, &[f32])> = Vec::with_capacity(8 * m);
+    for (ki, ins) in [(0, &q_ins), (1, &k_ins), (2, &v_ins), (3, &q_ins), (4, &q_ins), (5, &q_ins)] {
+        for x in ins { jobs.push((&layer.proj_keys[ki], x)); }
+    }
+    if let (Some(kd), Some(vd)) = (&layer.k_sconv_dyn_key, &layer.v_sconv_dyn_key) {
+        for x in &k_ins { jobs.push((kd, x)); }
+        for x in &v_ins { jobs.push((vd, x)); }
+    }
+    let mut projs = c.project_exact_many(&jobs)?;
+    for (ki, ins) in [(0, &q_ins), (1, &k_ins), (2, &v_ins), (3, &q_ins), (4, &q_ins), (5, &q_ins)] {
+        apply_dense_lora_batch(c, &layer.dense_loras[ki], ins, &mut projs[ki * m..(ki + 1) * m])?;
+    }
+    let mut cur = 0;
+    let mut take_m = || { let s: Vec<_> = projs[cur..cur + m].iter_mut().map(std::mem::take).collect(); cur += m; s };
+    let (mut q_all, mut k_all, mut v_all, mut rel_all, gate_all, sink_all) = (take_m(), take_m(), take_m(), take_m(), take_m(), take_m());
+    let (k_dyn, v_dyn) = if layer.k_sconv_dyn_key.is_some() { (Some(take_m()), Some(take_m())) } else { (None, None) };
+
+    let ac = layer.attn_cfg;
+    let mut gated = Vec::with_capacity(m);
+    for t in 0..m {
+        let pos = start_pos + t;
+        let tau = if layer.is_sliding { 1.0 } else { log_scale_factor(pos, cfg.log_scaling_n_floor, cfg.log_scaling_alpha) };
+        for (vec, sc, d, clip) in [(&mut q_all[t], &layer.q_clip_scale, ac.head_dim, cfg.qk_l2_clip), (&mut rel_all[t], &layer.rel_clip_scale, ac.d_rel, cfg.rel_l2_clip)] {
+            for head in 0..ac.num_heads {
+                let sl = &mut vec[head * d..(head + 1) * d];
+                scaled_l2_clip_in_place(sl, &sc[head * d..(head + 1) * d], clip)?;
+                bf16_round_in_place(sl);
+                if tau != 1.0 { for v in sl.iter_mut() { *v *= tau; } bf16_round_in_place(sl); }
+            }
+        }
+        if let (Some(kda), Some(vda)) = (&k_dyn, &v_dyn) {
+            cache.k_conv.step_dynamic_residual(&mut k_all[t], &layer.k_sconv_w, &kda[t], ac.num_kv_heads)?;
+            cache.v_conv.step_dynamic_residual(&mut v_all[t], &layer.v_sconv_w, &vda[t], ac.num_kv_heads)?;
+        } else {
+            cache.k_conv.step_static_residual(&mut k_all[t], &layer.k_sconv_w)?;
+            cache.v_conv.step_static_residual(&mut v_all[t], &layer.v_sconv_w)?;
+        }
+        bf16_round_in_place(&mut k_all[t]);
+        bf16_round_in_place(&mut v_all[t]);
+        for kh in 0..ac.num_kv_heads {
+            let (ks, vs) = (&mut k_all[t][kh * ac.head_dim..(kh + 1) * ac.head_dim], &mut v_all[t][kh * ac.head_dim..(kh + 1) * ac.head_dim]);
+            l2_clip_in_place(ks, cfg.qk_l2_clip); bf16_round_in_place(ks);
+            rms_norm_unweighted_in_place(vs, eps); bf16_round_in_place(vs);
+        }
+        let mut out_t = vec![0.0; ac.num_heads * ac.head_dim];
+        cache.kv.step_into(pos, &q_all[t], &k_all[t], &v_all[t], Some(RelBiasInput { states: &rel_all[t], proj: &layer.rel_proj }), Some(&sink_all[t]), &mut scratch.scores, &mut scratch.rel_logits, &mut out_t)?;
+        bf16_round_in_place(&mut out_t);
+        for (a, &g) in out_t.iter_mut().zip(&gate_all[t]) { *a *= sigmoid(g); }
+        bf16_round_in_place(&mut out_t);
+        gated.push(out_t);
+    }
+    let wo_jobs: Vec<(&str, &[f32])> = gated.iter().map(|g| (layer.proj_keys[6].as_str(), g.as_slice())).collect();
+    let mut attn_projs = c.project_exact_many(&wo_jobs)?;
+    apply_dense_lora_batch(c, &layer.dense_loras[6], &gated, &mut attn_projs)?;
+    Ok(attn_projs)
+}
+
+/// CPU reference MoE step (pre-norm + router + optional LoRAs + w13 + SiTU-GLU + w2 combine).
+fn cpu_moe_step(c: &Checkpoint, cfg: &Inkling2Config, layer: &PhysicalLayer, mlp_ins: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, String> {
+    let (m, h, eps) = (mlp_ins.len(), cfg.hidden_size, cfg.rms_eps);
+    let mut mlp_normed = vec![vec![0.0; h]; m];
+    for t in 0..m {
+        rms_norm_weighted(&mlp_ins[t], &layer.mlp_norm, eps, &mut mlp_normed[t])?;
+        bf16_round_in_place(&mut mlp_normed[t]);
+    }
+    let r_jobs: Vec<(&str, &[f32])> = mlp_normed.iter().map(|x| (layer.proj_keys[7].as_str(), x.as_slice())).collect();
+    let mut r_logits = c.project_exact_many(&r_jobs)?;
+    apply_dense_lora_batch(c, &layer.dense_loras[7], &mlp_normed, &mut r_logits)?;
+    let mut assignments = Vec::with_capacity(m * cfg.top_k);
+    for (t, logits) in r_logits.iter().enumerate() {
+        for (eid, w) in route_biased_sigmoid(logits, &layer.router_bias, cfg.top_k, cfg.route_scale)? {
+            assignments.push((eid, t, w));
+        }
+    }
+    assignments.sort_unstable_by_key(|&(eid, t, _)| (eid, t));
+    let mut last_eid = usize::MAX;
+    for &(eid, _, _) in &assignments {
+        if eid != last_eid {
+            c.prefetch_stacked_quant_expert(&layer.w13_spec, eid)?;
+            c.prefetch_stacked_quant_expert(&layer.w2_spec, eid)?;
+            last_eid = eid;
+        }
+    }
+    let w13_jobs: Vec<(usize, &[f32])> = assignments.iter().map(|&(eid, t, _)| (eid, mlp_normed[t].as_slice())).collect();
+    let mut w13_outs = c.project_stacked_experts(&layer.w13_spec, &w13_jobs)?;
+    if let Some(lora) = c.lora() {
+        for (&(eid, t, _), gu) in assignments.iter().zip(&mut w13_outs) {
+            if let Some(m1) = &layer.moe_loras[0] { lora.apply_moe_cpu(m1, eid, &mlp_normed[t], gu, 0, 2)?; }
+            if let Some(m3) = &layer.moe_loras[1] { lora.apply_moe_cpu(m3, eid, &mlp_normed[t], gu, 1, 2)?; }
+        }
+    }
+    let acts: Vec<Vec<f32>> = w13_outs.iter().map(|gu| {
+        let mut act = vec![0.0; cfg.intermediate_size];
+        apply_situ_glu_interleaved(gu, cfg.mlp_gate_softcap, cfg.mlp_up_softcap, &mut act)?;
+        bf16_round_in_place(&mut act);
+        Ok(act)
+    }).collect::<Result<_, String>>()?;
+    let w2_jobs: Vec<(usize, &[f32])> = assignments.iter().zip(&acts).map(|(&(eid, _, _), a)| (eid, a.as_slice())).collect();
+    let mut w2_outs = c.project_stacked_experts(&layer.w2_spec, &w2_jobs)?;
+    if let (Some(lora), Some(m2)) = (c.lora(), &layer.moe_loras[2]) {
+        for ((&(eid, _, _), act), eout) in assignments.iter().zip(&acts).zip(&mut w2_outs) {
+            lora.apply_moe_cpu(m2, eid, act, eout, 0, 1)?;
+        }
+    }
+    let mut mlp_outs = vec![vec![0.0; h]; m];
+    for (&(_, t, w), eout) in assignments.iter().zip(&w2_outs) { axpy_f32(&mut mlp_outs[t], eout, w); }
+    Ok(mlp_outs)
 }
 
 /// Emit GPU cross-pass message gate ops for 1 (MLP) or 3 (Q/K/V) streams concurrently.
@@ -1067,6 +1258,14 @@ impl ModelBackend for Inkling2 {
             TileOut::Logits(v) => Ok(Some(v)),
             _ => Ok(None),
         }
+    }
+
+    fn apply_head_lora(&self, c: &Checkpoint, hidden: &[f32], logits: &mut [f32]) -> Result<(), String> {
+        if let (Some(lora), Some(d)) = (c.lora(), &self.head_lora) {
+            let n = d.out_dim.min(logits.len());
+            lora.apply_dense_cpu(d, hidden, &mut logits[..n])?;
+        }
+        Ok(())
     }
 
     fn postprocess_logits(&self, logits: &mut Vec<f32>) {

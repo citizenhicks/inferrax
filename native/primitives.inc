@@ -7,6 +7,7 @@ typedef enum {
     PrimPsoMoeW13NvFp4, PrimPsoMoeW13MxFp8, PrimPsoMoeW13MxFp4, PrimPsoMoeW13Bf16,
     PrimPsoMoeW2NvFp4,  PrimPsoMoeW2MxFp8,  PrimPsoMoeW2MxFp4,  PrimPsoMoeW2Bf16,
     PrimPsoGreedyTiles,
+    PrimPsoLoraA, PrimPsoLoraBAdd, PrimPsoMoeLoraA, PrimPsoMoeLoraW2Add,
     PrimPsoCount
 } PrimPsoIdx;
 
@@ -37,7 +38,8 @@ static EmlxPrimState *prim_ensure_pipelines(EmlxLinear *linear, char *error, siz
         @"prim_gqa_attn", @"prim_router_topk_check",
         @"prim_moe_w13_nvfp4", @"prim_moe_w13_mxfp8", @"prim_moe_w13_mxfp4", @"prim_moe_w13_bf16",
         @"prim_moe_w2_nvfp4",  @"prim_moe_w2_mxfp8",  @"prim_moe_w2_mxfp4",  @"prim_moe_w2_bf16",
-        @"m5_greedy_tiles"
+        @"m5_greedy_tiles",
+        @"prim_lora_a", @"prim_lora_b_add", @"prim_moe_lora_a", @"prim_moe_lora_w2_add"
     };
     NSError *err = nil;
     for (size_t i = 0; i < PrimPsoCount; ++i) {
@@ -65,7 +67,8 @@ static EmlxPrimState *prim_ensure_pipelines(EmlxLinear *linear, char *error, siz
 typedef enum {
     PrimOpBarrier = 0, PrimOpRmsNorm, PrimOpVec, PrimOpL2Clip, PrimOpRopeNeoX,
     PrimOpCausalConv1d, PrimOpBlockAttnRes, PrimOpKvWrite, PrimOpGqaAttn,
-    PrimOpLinear, PrimOpRouterTopK, PrimOpMoeW13Act, PrimOpMoeW2Combine, PrimOpGreedyArgmax
+    PrimOpLinear, PrimOpRouterTopK, PrimOpMoeW13Act, PrimOpMoeW2Combine, PrimOpGreedyArgmax,
+    PrimOpLoraAdd, PrimOpMoeLoraA, PrimOpMoeLoraW2Add
 } PrimOpCode;
 
 // Flat op descriptor mirrored verbatim by `NativePrimOp` in `src/backend/metal.rs`.
@@ -325,12 +328,15 @@ bool emlx_prim_exec(void *handle,
                         report(error, capacity, @"Unsupported quant format for MoE primitive");
                         return false;
                     }
-                    struct { uint32_t a[6]; float b[2]; } p = { {u[0],u[1],u[2],u[3],u[4],u[5]}, {f[0],f[1]} };
+                    struct { uint32_t a[10]; float b[4]; } p = {
+                        {u[0],u[1],u[2],u[3],u[4],u[5],u[7],u[8],u[9],0u},
+                        {f[0],f[1],f[2],f[3]}
+                    };
                     uint32_t nsgs = u[3] <= 64u ? 1u : 4u;
                     MTLSize grid = is_w2 ? MTLSizeMake(u[2], u[0], 1) : MTLSizeMake((u[3] + nsgs * 2u - 1u) / (nsgs * 2u), u[0] * u[1], 1);
                     MTLSize tg = is_w2 ? MTLSizeMake(u[1] * 32u, 1, 1) : MTLSizeMake(nsgs * 32u, 1, 1);
                     prim_bind_and_dispatch(enc, pso, &p, sizeof(p), bufs, n_bufs, dummy,
-                                           op, is_w2 ? 4 : 3, stop_buf, stop_off, grid, tg);
+                                           op, is_w2 ? 4 : 8, stop_buf, stop_off, grid, tg);
                     break;
                 }
                 case PrimOpGreedyArgmax: {
@@ -341,6 +347,42 @@ bool emlx_prim_exec(void *handle,
                     [enc setBytes:&vocab length:sizeof(vocab) atIndex:2];
                     [enc setBuffer:stop_buf offset:stop_off atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(tiles, u[1], 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    break;
+                }
+                case PrimOpLoraAdd: {
+                    struct { uint32_t a[5]; float b; } p = { {u[0],u[1],u[2],u[3],u[4]}, f[0] };
+                    id<MTLBuffer> tmp_b = prim_buf(bufs, n_bufs, op->b[3], dummy);
+                    uint32_t tg_a = u[1] <= 32u ? 32u : (u[1] <= 64u ? 64u : 128u);
+                    [enc setComputePipelineState:st->pso[PrimPsoLoraA]];
+                    [enc setBytes:&p length:sizeof(p) atIndex:0];
+                    [enc setBuffer:prim_buf(bufs, n_bufs, op->b[0], dummy) offset:op->o[0] atIndex:1];
+                    [enc setBuffer:prim_buf(bufs, n_bufs, op->b[1], dummy) offset:op->o[1] atIndex:2];
+                    [enc setBuffer:tmp_b offset:op->o[3] atIndex:3];
+                    [enc setBuffer:stop_buf offset:stop_off atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(u[3], u[0], 1) threadsPerThreadgroup:MTLSizeMake(tg_a, 1, 1)];
+                    id<MTLResource> tr = tmp_b;
+                    [enc memoryBarrierWithResources:&tr count:1];
+                    [enc setComputePipelineState:st->pso[PrimPsoLoraBAdd]];
+                    [enc setBytes:&p length:sizeof(p) atIndex:0];
+                    [enc setBuffer:tmp_b offset:op->o[3] atIndex:1];
+                    [enc setBuffer:prim_buf(bufs, n_bufs, op->b[2], dummy) offset:op->o[2] atIndex:2];
+                    [enc setBuffer:prim_buf(bufs, n_bufs, op->b[4], dummy) offset:op->o[4] atIndex:3];
+                    [enc setBuffer:stop_buf offset:stop_off atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake((u[2] + 3u) / 4u, u[0], 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    break;
+                }
+                case PrimOpMoeLoraA: {
+                    struct { uint32_t a[6]; } p = { {u[0],u[1],u[2],u[3],u[4],0u} };
+                    uint32_t n_rows = ((u[4] & 1u) && !(u[4] & 2u)) ? u[0] : (u[0] * u[1]);
+                    uint32_t tg = u[2] <= 32u ? 32u : (u[2] <= 64u ? 64u : 128u);
+                    prim_bind_and_dispatch(enc, st->pso[PrimPsoMoeLoraA], &p, sizeof(p), bufs, n_bufs, dummy,
+                                           op, 4, stop_buf, stop_off, MTLSizeMake(u[3], n_rows, 1), MTLSizeMake(tg, 1, 1));
+                    break;
+                }
+                case PrimOpMoeLoraW2Add: {
+                    struct { uint32_t a[6]; float b; uint32_t pad; } p = { {u[0],u[1],u[2],u[3],u[4],u[5]}, f[0], 0u };
+                    prim_bind_and_dispatch(enc, st->pso[PrimPsoMoeLoraW2Add], &p, sizeof(p), bufs, n_bufs, dummy,
+                                           op, 5, stop_buf, stop_off, MTLSizeMake((u[2] + 3u) / 4u, u[0], 1), MTLSizeMake(128, 1, 1));
                     break;
                 }
                 default:

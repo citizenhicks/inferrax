@@ -158,12 +158,13 @@ New architectures plug in without modifying `Decoder`, `Scheduler`, `Server`, or
 - **`src/backend/mod.rs` (`ComputeBackend`)** — Hardware-agnostic seam exposing opaque `DeviceBuf`, `WeightRef`, `SlabRef`, `StateSnapshot`, and typed `PrimOp` / `OpStream` commands. Apple Silicon Metal lives behind `src/backend/metal.rs` + `native/primitives.{metal,inc}`; future CUDA, ROCm, Vulkan, or CPU backends drop into this seam without touching model definitions.
 - **`src/models/mod.rs` (`ModelBackend`)** — Registry plus shared `DeviceKvPool` (race-free SWA rings & growing full-attention KV), `emit_device_head`, and `Cfg` helpers. Adding a new model only requires implementing `ModelBackend` in `src/models/<arch>.rs` and registering its `model_type` in `open_model`.
 - **`src/primitives/`** — Reusable CPU reference primitives & parity oracles (RMSNorm, L2 clip, RoPE, causal conv1d, Block AttnRes, GQA with SWA/rel-bias/sinks, biased sigmoid MoE, loop schedules).
+- **Unmerged runtime LoRA (`src/lora.rs`, `--lora <DIR>`)** — Hardware-agnostic PEFT LoRA seam supporting standard 2D linear projections (`A: [r, K]`, `B: [N, r]`), LM head adapters, and 3D stacked MoE expert adapters (`A: [E_a, r, K]`, `B: [E_b, N, r]` with shared or per-expert factors) evaluated in BF16 without re-quantizing NVFP4/MXFP4 base weights, sharing one GPU LoRA buffer across concurrent requests.
 - **Dynamic tool calling (`src/server.rs`)** — OpenAI (`/v1/chat/completions`, SSE) and Anthropic (`/v1/messages`) endpoints support changing tool definitions per turn across Qwen, Mistral 5, Inkling-2 (`tml_v0`), and Muse-Glimmer (`ATEM`) with streaming reasoning + tool-call parsers.
 
 ## Repository layout
 
-- `src/backend/`, `native/primitives.{metal,inc}` — hardware-agnostic `ComputeBackend` trait + single-command-buffer Metal primitive engine.
-- `src/models/`, `src/primitives/` — pluggable `ModelBackend` registry (`inkling2`, `muse_glimmer`) and reusable neural network primitives.
+- `src/backend/`, `native/primitives.{metal,inc}` — hardware-agnostic `ComputeBackend` trait + single-command-buffer Metal primitive engine (including dense & stacked-MoE LoRA primitives).
+- `src/lora.rs`, `src/models/`, `src/primitives/` — validated PEFT LoRA loader, pluggable `ModelBackend` registry (`inkling2`, `muse_glimmer`), and reusable neural network primitives.
 - `src/quant.rs`, `native/quant.{metal,inc}` — 12-format weight quantization + dynamic activation quant + Metal 4.1 NAX & 4-row SIMD kernels (shared across all models).
 - `src/experts.rs`, `src/checkpoint.rs` — zero-copy mmap SafeTensors loader, on-load requantization, and bounded SLRU GPU expert slab pool.
 - `src/scheduler.rs`, `vendor/surgecore/` — eSurge continuous batching, multi-checkpoint rolling prefix cache with rollback, and speculative verification.

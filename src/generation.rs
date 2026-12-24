@@ -100,8 +100,15 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     ) = (None, None, None);
     let mut target_quant: Option<Option<QuantFormat>> = None;
     let mut act_quant: Option<ActQuantMode> = None;
+    let mut lora_dir: Option<&str> = None;
     while let [rest @ .., flag, n] = args {
         match *flag {
+            "--lora" => {
+                if lora_dir.is_some() {
+                    return Err(format!("duplicate {flag}"));
+                }
+                lora_dir = Some(*n);
+            }
             "--quant" | "--model-format" => {
                 if target_quant.is_some() {
                     return Err(format!("duplicate {flag}"));
@@ -187,6 +194,10 @@ pub(super) fn run(cmd: &str, dir: &Path, args: &[OsString]) -> Result<(), String
     let start = Instant::now();
     // SAFETY: all generation commands require completed, immutable checkpoints.
     let mut model = unsafe { Checkpoint::open(dir) }?;
+    if let Some(ldir) = lora_dir {
+        // SAFETY: local immutable LoRA adapter directory.
+        unsafe { model.load_lora(Path::new(ldir))?; }
+    }
     if let Some(q) = target_quant {
         model.set_target_quant(q);
     }
@@ -481,6 +492,7 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --lookahead: {val}"))?;
             }
             "--draft" => cfg.draft_dir = Some(PathBuf::from(val)),
+            "--lora" => cfg.lora_dir = Some(PathBuf::from(val)),
             "--draft-format" => cfg.draft_format = QuantFormat::parse(val)?,
             "--draft-clip" => {
                 if val.eq_ignore_ascii_case("auto") {
@@ -656,11 +668,15 @@ pub(super) fn serve(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                 }
             ),
             format!(
-                "{}  weights {}   {} {}",
+                "{}  weights {}   {} {}{}",
                 st.muted("Precision: "),
                 st.cyan_bold(cfg.target_quant.map_or("native", QuantFormat::name)),
                 st.muted("act-quant:"),
                 st.amber(cfg.act_quant.name()),
+                match server.lora_meta() {
+                    Some((r, d, m)) => format!("   {} r={r} ({d}d+{m}m)", st.magenta_bold("LoRA:")),
+                    None => String::new(),
+                },
             ),
             format!(
                 "{}  {} tok   {} {}   {} {}",
@@ -799,6 +815,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
     let mut max_tokens: usize = 2048;
     let mut lookahead: usize = 0;
     let mut draft_dir: Option<PathBuf> = None;
+    let mut lora_dir: Option<PathBuf> = None;
     let mut draft_format = QuantFormat::MxFp4;
     let mut draft_clip: Option<f32> = None;
     let mut thinking = "high".to_owned();
@@ -841,6 +858,7 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
                     .map_err(|_| format!("invalid --lookahead: {val}"))?;
             }
             "--draft" => draft_dir = Some(PathBuf::from(val)),
+            "--lora" => lora_dir = Some(PathBuf::from(val)),
             "--draft-format" => draft_format = QuantFormat::parse(val)?,
             "--draft-clip" => {
                 if val.eq_ignore_ascii_case("auto") {
@@ -899,6 +917,10 @@ pub(super) fn chat(dir: &Path, raw_args: &[OsString]) -> Result<(), String> {
 
     // SAFETY: local immutable checkpoint directories.
     let mut model = unsafe { Checkpoint::open(dir) }?;
+    if let Some(ldir) = &lora_dir {
+        // SAFETY: local immutable LoRA adapter directory.
+        unsafe { model.load_lora(ldir)?; }
+    }
     model.set_target_quant(target_quant);
     model.set_act_quant(act_quant);
     let model_type = model

@@ -1890,6 +1890,39 @@ mod tests {
     }
 
     #[test]
+    fn sgmm_32x64_and_q512_k2304_match_cpu_oracle() {
+        let engine = QuantEngine::new().unwrap();
+        // K=2304 (K % 512 == 256) exercises q512 256-col tail at M=1,4 and SGMM 32x64 at M=16,45.
+        let (rows, cols) = (1024usize, 2304usize);
+        let w = deterministic_data(rows * cols, 0x31415926, 0.04, true);
+        let x45 = deterministic_data(45 * cols, 0x27182818, 0.5, false);
+        for fmt in QuantFormat::ALL {
+            let qm = QuantMatrix::from_f32(fmt, rows, cols, &w).unwrap();
+            let w_deq = qm.dequantize_f32();
+            let gpu = engine.upload(&qm).unwrap();
+            for &(m, mode) in &[(1, QuantDispatch::Simt), (4, QuantDispatch::Simt), (16, QuantDispatch::Auto), (45, QuantDispatch::Auto)] {
+                let x = &x45[..m * cols];
+                let ref_y = cpu_matmul(x, &w_deq, m, rows, cols);
+                let got_y = engine.matmul_with_dispatch(&gpu, x, m, mode).unwrap();
+                let err = rel_rmse(&got_y, &ref_y);
+                assert!(err < 0.005, "{fmt:?} {mode:?} M={m} K={cols} rel_rmse={err:.5}");
+            }
+        }
+        // Non-multiple-of-64 N (rows=540) + partial M-tile (M=45) verifies SGMM edge guards.
+        let (erows, ecols) = (540usize, 512usize);
+        let ew = deterministic_data(erows * ecols, 0x77778888, 0.04, false);
+        let ex = deterministic_data(45 * ecols, 0x9999aaaa, 0.5, false);
+        for fmt in [QuantFormat::MxFp4, QuantFormat::NvFp4, QuantFormat::MxFp8, QuantFormat::Bf16] {
+            let qm = QuantMatrix::from_f32(fmt, erows, ecols, &ew).unwrap();
+            let gpu = engine.upload(&qm).unwrap();
+            let ref_y = cpu_matmul(&ex, &qm.dequantize_f32(), 45, erows, ecols);
+            let got_y = engine.matmul(&gpu, &ex, 45).unwrap();
+            let err = rel_rmse(&got_y, &ref_y);
+            assert!(err < 0.005, "{fmt:?} SGMM edge N={erows} M=45 rel_rmse={err:.5}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_shapes_and_nonfinite_inputs() {
         let engine = QuantEngine::new().unwrap();
         assert!(QuantFormat::parse("bogus").is_err());

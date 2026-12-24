@@ -167,6 +167,7 @@ pub(crate) enum PrimOp {
     MoeW2Combine {
         tokens: u32, top_k: u32, hidden: u32, inter: u32, flags: u32,
         format: QuantFormat, selected: BufRef, weights: BufRef, act_in: BufRef, out: BufRef,
+        selected_ids: BufRef,
     },
     GreedyArgmax {
         vocab: u32, tokens: u32, logits: BufRef, tiles_out: BufRef,

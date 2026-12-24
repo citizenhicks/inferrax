@@ -2,10 +2,13 @@
 
 typedef enum {
     PrimPsoRmsNorm = 0, PrimPsoVecOp, PrimPsoL2Clip, PrimPsoRopeNeoX,
-    PrimPsoCausalConv1d, PrimPsoBlockAttnRes, PrimPsoKvWrite, PrimPsoGqaAttn,
-    PrimPsoRouterTopK,
+    PrimPsoCausalConv1d, PrimPsoBlockAttnRes, PrimPsoKvWrite, PrimPsoGqaAttn, PrimPsoGqaReduce,
+    PrimPsoRouterTopK, PrimPsoMoeBucket,
     PrimPsoMoeW13NvFp4, PrimPsoMoeW13MxFp8, PrimPsoMoeW13MxFp4, PrimPsoMoeW13Bf16,
+    PrimPsoMoeW13GrpNvFp4, PrimPsoMoeW13GrpMxFp8, PrimPsoMoeW13GrpMxFp4, PrimPsoMoeW13GrpBf16,
     PrimPsoMoeW2NvFp4,  PrimPsoMoeW2MxFp8,  PrimPsoMoeW2MxFp4,  PrimPsoMoeW2Bf16,
+    PrimPsoMoeW2GrpNvFp4, PrimPsoMoeW2GrpMxFp8, PrimPsoMoeW2GrpMxFp4, PrimPsoMoeW2GrpBf16,
+    PrimPsoMoeW2Reduce,
     PrimPsoGreedyTiles,
     PrimPsoLoraA, PrimPsoLoraBAdd, PrimPsoMoeLoraA, PrimPsoMoeLoraW2Add,
     PrimPsoCount
@@ -14,6 +17,7 @@ typedef enum {
 @interface EmlxPrimState : NSObject {
 @public
     id<MTLComputePipelineState> pso[PrimPsoCount];
+    NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *gqa_psos;
     id<MTLBuffer> dummy_buf;
 }
 @end
@@ -22,6 +26,49 @@ typedef enum {
     if (dummy_buf) mtl4_untrack_buffer(dummy_buf);
 }
 @end
+
+static id<MTLComputePipelineState> prim_get_gqa_pso(EmlxLinear *linear, EmlxPrimState *st,
+                                                    bool is_split, uint32_t hpt,
+                                                    bool kv_fp16, uint32_t nc4) {
+    NSString *key = [NSString stringWithFormat:@"%u#%u#%u#%u",
+                     is_split ? 1u : 0u, hpt, kv_fp16 ? 1u : 0u, nc4];
+    @synchronized(st->gqa_psos) {
+        id<MTLComputePipelineState> cached = st->gqa_psos[key];
+        if (cached) return cached;
+        MTLFunctionConstantValues *vals = [MTLFunctionConstantValues new];
+        [vals setConstantValue:&hpt type:MTLDataTypeUInt atIndex:10];
+        [vals setConstantValue:&kv_fp16 type:MTLDataTypeBool atIndex:11];
+        [vals setConstantValue:&nc4 type:MTLDataTypeUInt atIndex:12];
+        NSString *name = is_split ? @"prim_gqa_split" : @"prim_gqa_vec";
+        id<MTLFunction> fn = [linear->library newFunctionWithName:name constantValues:vals error:nil];
+        if (!fn) return nil;
+        id<MTLComputePipelineState> pso = [linear->queue.device newComputePipelineStateWithFunction:fn error:nil];
+        if (pso) st->gqa_psos[key] = pso;
+        return pso;
+    }
+}
+
+static inline uint32_t prim_gqa_pick_hpt(uint32_t num_heads, uint32_t num_kv_heads) {
+    if (!num_kv_heads || num_heads < num_kv_heads || (num_heads % num_kv_heads) != 0u) return 1u;
+    uint32_t gqa = num_heads / num_kv_heads;
+    if ((gqa % 4u) == 0u) return 4u;
+    if ((gqa % 3u) == 0u) return 3u;
+    if ((gqa % 2u) == 0u) return 2u;
+    return 1u;
+}
+
+static inline uint32_t prim_gqa_pick_splits(uint32_t tokens, uint32_t head_groups,
+                                            uint32_t base_pos, uint32_t swa) {
+    if (tokens == 0u || tokens > 4u || head_groups * tokens >= 64u) return 1u;
+    uint32_t max_pos = base_pos + tokens - 1u;
+    uint32_t max_n_kv = (swa && max_pos + 1u > swa) ? swa : (max_pos + 1u);
+    if (max_n_kv < 256u) return 1u;
+    uint32_t target = (160u + head_groups * tokens - 1u) / (head_groups * tokens);
+    uint32_t max_by_kv = max_n_kv / 64u;
+    uint32_t sp = target < max_by_kv ? target : max_by_kv;
+    if (sp > 32u) sp = 32u;
+    return sp >= 2u ? sp : 1u;
+}
 
 static EmlxPrimState *prim_ensure_pipelines(EmlxLinear *linear, char *error, size_t capacity) {
     if (linear->prim) return (EmlxPrimState *)linear->prim;
@@ -32,12 +79,16 @@ static EmlxPrimState *prim_ensure_pipelines(EmlxLinear *linear, char *error, siz
         report(error, capacity, @"Could not initialize Metal primitive engine");
         return nil;
     }
+    st->gqa_psos = [NSMutableDictionary new];
     static NSString *const kNames[PrimPsoCount] = {
         @"prim_rms_norm", @"prim_vec_op", @"prim_l2_clip", @"prim_rope_neox",
         @"prim_causal_conv1d", @"prim_block_attn_res", @"prim_kv_write",
-        @"prim_gqa_attn", @"prim_router_topk_check",
+        @"prim_gqa_attn", @"prim_gqa_reduce", @"prim_router_topk_check", @"prim_moe_bucket_slots",
         @"prim_moe_w13_nvfp4", @"prim_moe_w13_mxfp8", @"prim_moe_w13_mxfp4", @"prim_moe_w13_bf16",
+        @"prim_moe_w13_grouped_nvfp4", @"prim_moe_w13_grouped_mxfp8", @"prim_moe_w13_grouped_mxfp4", @"prim_moe_w13_grouped_bf16",
         @"prim_moe_w2_nvfp4",  @"prim_moe_w2_mxfp8",  @"prim_moe_w2_mxfp4",  @"prim_moe_w2_bf16",
+        @"prim_moe_w2_grouped_nvfp4",  @"prim_moe_w2_grouped_mxfp8",  @"prim_moe_w2_grouped_mxfp4",  @"prim_moe_w2_grouped_bf16",
+        @"prim_moe_w2_reduce",
         @"m5_greedy_tiles",
         @"prim_lora_a", @"prim_lora_b_add", @"prim_moe_lora_a", @"prim_moe_lora_w2_add"
     };
@@ -103,8 +154,9 @@ static inline void prim_bind_and_dispatch(id<MTLComputeCommandEncoder> enc,
     [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
 }
 
-static inline id<MTLComputePipelineState> prim_moe_pso(EmlxPrimState *st, uint32_t fmt, bool w2) {
-    int base = w2 ? PrimPsoMoeW2NvFp4 : PrimPsoMoeW13NvFp4;
+static inline id<MTLComputePipelineState> prim_moe_pso(EmlxPrimState *st, uint32_t fmt, bool w2, bool grouped) {
+    int base = w2 ? (grouped ? PrimPsoMoeW2GrpNvFp4 : PrimPsoMoeW2NvFp4)
+                  : (grouped ? PrimPsoMoeW13GrpNvFp4 : PrimPsoMoeW13NvFp4);
     switch (fmt) {
         case QuantFmtNvFp4: return st->pso[base + 0];
         case QuantFmtMxFp8: return st->pso[base + 1];
@@ -208,10 +260,23 @@ bool emlx_prim_exec(void *handle,
 
         size_t need_work = 0;
         for (size_t i = 0; i < n_ops; ++i) {
-            if (ops[i].op == PrimOpLinear && ops[i].u[2] >= 4u) {
-                size_t w = quant_work_bytes_needed(ops[i].u[2], ops[i].u[1], ops[i].u[0]);
-                if (w > need_work) need_work = w;
+            const PrimOp *op = &ops[i];
+            size_t w = 0;
+            if (op->op == PrimOpLinear && op->u[2] >= 4u) {
+                w = quant_work_bytes_needed(op->u[2], op->u[1], op->u[0]);
+            } else if (op->op == PrimOpGqaAttn && op->u[3] <= 256u && (op->u[3] & 3u) == 0u) {
+                uint32_t hpt = prim_gqa_pick_hpt(op->u[1], op->u[2]);
+                uint32_t sp = prim_gqa_pick_splits(op->u[0], op->u[1] / hpt, op->u[4], op->u[5]);
+                if (sp > 1u) {
+                    w = quant_align256((size_t)op->u[0] * op->u[1] * sp * (op->u[3] + 4u) * sizeof(float));
+                }
+            } else if (op->op == PrimOpMoeW13Act && op->u[0] >= 4u && op->u[1] >= 1u && op->b[3] != UINT16_MAX) {
+                w = 256u + quant_align256((size_t)op->u[0] * op->u[1] * 32u);
+            } else if (op->op == PrimOpMoeW2Combine && op->u[0] >= 4u && op->u[1] >= 1u && op->b[4] != UINT16_MAX) {
+                size_t slots = (size_t)op->u[0] * op->u[1];
+                w = 256u + quant_align256(slots * 32u) + quant_align256(slots * op->u[2] * sizeof(float));
             }
+            if (w > need_work) need_work = w;
         }
         id<MTLBuffer> work_buf = need_work ? quant_ensure_scratch(linear, need_work) : nil;
         size_t work_bytes = work_buf ? work_buf.length : 0;
@@ -244,9 +309,12 @@ bool emlx_prim_exec(void *handle,
                 }
                 case PrimOpVec: {
                     if (u[0] == 0u) break;
-                    struct { uint32_t a[3]; float b[2]; uint32_t pad; } p = { {u[0],u[1],u[2]}, {f[0],f[1]}, 0u };
+                    bool vec4 = ((u[0] & 3u) == 0u) &&
+                                (((op->o[0] | op->o[1] | op->o[2] | op->o[3] | op->o[4] | op->o[5]) & 15u) == 0u);
+                    struct { uint32_t a[3]; float b[2]; uint32_t pad; } p = { {u[0],u[1],u[2]}, {f[0],f[1]}, vec4 ? 1u : 0u };
+                    uint32_t items = vec4 ? (u[0] >> 2) : u[0];
                     prim_bind_and_dispatch(enc, st->pso[PrimPsoVecOp], &p, sizeof(p), bufs, n_bufs, dummy,
-                                           op, 6, stop_buf, stop_off, MTLSizeMake((u[0] + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+                                           op, 6, stop_buf, stop_off, MTLSizeMake((items + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
                     break;
                 }
                 case PrimOpL2Clip: {
@@ -285,6 +353,51 @@ bool emlx_prim_exec(void *handle,
                 }
                 case PrimOpGqaAttn: {
                     struct { uint32_t a[13]; float b; } p = { {u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12]}, f[0] };
+                    if (u[3] <= 256u && (u[3] & 3u) == 0u) {
+                        uint32_t hpt = prim_gqa_pick_hpt(u[1], u[2]);
+                        uint32_t head_groups = u[1] / hpt;
+                        uint32_t nc4 = ((u[3] >> 2) + 31u) >> 5;
+                        uint32_t n_splits = prim_gqa_pick_splits(u[0], head_groups, u[4], u[5]);
+                        if (n_splits > 1u && work_buf) {
+                            id<MTLComputePipelineState> p_sp = prim_get_gqa_pso(linear, st, true, hpt, u[7] != 0u, nc4);
+                            if (p_sp) {
+                                struct { uint32_t a[13]; float b; uint32_t n_splits; uint32_t split_stride; } sp = {
+                                    {u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12]},
+                                    f[0], n_splits, u[3] + 4u
+                                };
+                                id<MTLResource> wr = work_buf;
+                                if (work_busy) [enc memoryBarrierWithResources:&wr count:1];
+                                [enc setComputePipelineState:p_sp];
+                                [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+                                [enc setBuffer:prim_buf(bufs, n_bufs, op->b[0], dummy) offset:op->o[0] atIndex:1];
+                                [enc setBuffer:prim_buf(bufs, n_bufs, op->b[1], dummy) offset:op->o[1] atIndex:2];
+                                [enc setBuffer:prim_buf(bufs, n_bufs, op->b[2], dummy) offset:op->o[2] atIndex:3];
+                                [enc setBuffer:prim_buf(bufs, n_bufs, op->b[3], dummy) offset:op->o[3] atIndex:4];
+                                [enc setBuffer:work_buf offset:0 atIndex:5];
+                                [enc setBuffer:stop_buf offset:stop_off atIndex:6];
+                                [enc dispatchThreadgroups:MTLSizeMake(head_groups, u[0], n_splits)
+                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                [enc memoryBarrierWithResources:&wr count:1];
+                                [enc setComputePipelineState:st->pso[PrimPsoGqaReduce]];
+                                [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+                                [enc setBuffer:work_buf offset:0 atIndex:1];
+                                [enc setBuffer:prim_buf(bufs, n_bufs, op->b[4], dummy) offset:op->o[4] atIndex:2];
+                                [enc setBuffer:prim_buf(bufs, n_bufs, op->b[5], dummy) offset:op->o[5] atIndex:3];
+                                [enc setBuffer:prim_buf(bufs, n_bufs, op->b[6], dummy) offset:op->o[6] atIndex:4];
+                                [enc setBuffer:stop_buf offset:stop_off atIndex:5];
+                                [enc dispatchThreadgroups:MTLSizeMake(u[1], u[0], 1)
+                                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                work_busy = true;
+                                break;
+                            }
+                        }
+                        id<MTLComputePipelineState> p_vec = prim_get_gqa_pso(linear, st, false, hpt, u[7] != 0u, nc4);
+                        if (p_vec) {
+                            prim_bind_and_dispatch(enc, p_vec, &p, sizeof(p), bufs, n_bufs, dummy,
+                                                   op, 7, stop_buf, stop_off, MTLSizeMake(head_groups, u[0], 1), MTLSizeMake(128, 1, 1));
+                            break;
+                        }
+                    }
                     prim_bind_and_dispatch(enc, st->pso[PrimPsoGqaAttn], &p, sizeof(p), bufs, n_bufs, dummy,
                                            op, 7, stop_buf, stop_off, MTLSizeMake(u[1], u[0], 1), MTLSizeMake(128, 1, 1));
                     break;
@@ -322,7 +435,10 @@ bool emlx_prim_exec(void *handle,
                 case PrimOpMoeW13Act:
                 case PrimOpMoeW2Combine: {
                     bool is_w2 = (op->op == PrimOpMoeW2Combine);
-                    id<MTLComputePipelineState> pso = prim_moe_pso(st, u[6], is_w2);
+                    uint16_t sel_id_idx = is_w2 ? op->b[4] : op->b[3];
+                    size_t sel_id_off = is_w2 ? op->o[4] : op->o[3];
+                    bool use_grouped = (work_buf != nil && u[0] >= 4u && u[1] >= 1u && sel_id_idx != UINT16_MAX);
+                    id<MTLComputePipelineState> pso = prim_moe_pso(st, u[6], is_w2, use_grouped);
                     if (!pso) {
                         [enc endEncoding];
                         report(error, capacity, @"Unsupported quant format for MoE primitive");
@@ -332,6 +448,55 @@ bool emlx_prim_exec(void *handle,
                         {u[0],u[1],u[2],u[3],u[4],u[5],u[7],u[8],u[9],0u},
                         {f[0],f[1],f[2],f[3]}
                     };
+                    if (use_grouped) {
+                        uint32_t total_slots = u[0] * u[1];
+                        id<MTLResource> wr = work_buf;
+                        if (work_busy) [enc memoryBarrierWithResources:&wr count:1];
+                        [enc setComputePipelineState:st->pso[PrimPsoMoeBucket]];
+                        [enc setBytes:&total_slots length:sizeof(total_slots) atIndex:0];
+                        [enc setBuffer:prim_buf(bufs, n_bufs, sel_id_idx, dummy) offset:sel_id_off atIndex:1];
+                        [enc setBuffer:work_buf offset:0 atIndex:2];
+                        [enc setBuffer:work_buf offset:256 atIndex:3];
+                        [enc setBuffer:stop_buf offset:stop_off atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc memoryBarrierWithResources:&wr count:1];
+                        if (!is_w2) {
+                            uint32_t nsgs = u[3] <= 64u ? 1u : 4u;
+                            [enc setComputePipelineState:pso];
+                            [enc setBytes:&p length:sizeof(p) atIndex:0];
+                            for (size_t k = 0; k < 8; ++k) {
+                                [enc setBuffer:prim_buf(bufs, n_bufs, op->b[k], dummy) offset:op->o[k] atIndex:1 + k];
+                            }
+                            [enc setBuffer:work_buf offset:0 atIndex:9];
+                            [enc setBuffer:work_buf offset:256 atIndex:10];
+                            [enc setBuffer:stop_buf offset:stop_off atIndex:11];
+                            [enc dispatchThreadgroups:MTLSizeMake((u[3] + nsgs * 2u - 1u) / (nsgs * 2u), total_slots, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(nsgs * 32u, 1, 1)];
+                        } else {
+                            size_t slot_out_off = 256u + quant_align256((size_t)total_slots * 32u);
+                            [enc setComputePipelineState:pso];
+                            [enc setBytes:&p length:sizeof(p) atIndex:0];
+                            [enc setBuffer:prim_buf(bufs, n_bufs, op->b[0], dummy) offset:op->o[0] atIndex:1];
+                            [enc setBuffer:prim_buf(bufs, n_bufs, op->b[1], dummy) offset:op->o[1] atIndex:2];
+                            [enc setBuffer:prim_buf(bufs, n_bufs, op->b[2], dummy) offset:op->o[2] atIndex:3];
+                            [enc setBuffer:work_buf offset:slot_out_off atIndex:4];
+                            [enc setBuffer:work_buf offset:0 atIndex:5];
+                            [enc setBuffer:work_buf offset:256 atIndex:6];
+                            [enc setBuffer:stop_buf offset:stop_off atIndex:7];
+                            [enc dispatchThreadgroups:MTLSizeMake((u[2] + 7u) / 8u, total_slots, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            [enc memoryBarrierWithResources:&wr count:1];
+                            [enc setComputePipelineState:st->pso[PrimPsoMoeW2Reduce]];
+                            [enc setBytes:&p length:sizeof(p) atIndex:0];
+                            [enc setBuffer:work_buf offset:slot_out_off atIndex:1];
+                            [enc setBuffer:prim_buf(bufs, n_bufs, op->b[3], dummy) offset:op->o[3] atIndex:2];
+                            [enc setBuffer:stop_buf offset:stop_off atIndex:3];
+                            [enc dispatchThreadgroups:MTLSizeMake((u[2] + 255u) / 256u, u[0], 1)
+                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        }
+                        work_busy = true;
+                        break;
+                    }
                     uint32_t nsgs = u[3] <= 64u ? 1u : 4u;
                     MTLSize grid = is_w2 ? MTLSizeMake(u[2], u[0], 1) : MTLSizeMake((u[3] + nsgs * 2u - 1u) / (nsgs * 2u), u[0] * u[1], 1);
                     MTLSize tg = is_w2 ? MTLSizeMake(u[1] * 32u, 1, 1) : MTLSizeMake(nsgs * 32u, 1, 1);

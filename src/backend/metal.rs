@@ -66,8 +66,8 @@ impl NativePrimOp {
                 Self::with(10, &[tokens, num_experts, top_k, layer_id, max_misses], &[route_scale], &[logits, bias, table, selected, weights, selected_ids, miss_buf]),
             PrimOp::MoeW13Act { tokens, top_k, hidden, inter, act_mode, flags, format, beta_gate, beta_up, selected, x_in, act_out, lora } =>
                 Self::with(11, &[tokens, top_k, hidden, inter, act_mode as u32, flags, format as u32, lora.w1_rank, lora.w3_rank, lora.flags], &[beta_gate, beta_up, lora.w1_scale, lora.w3_scale], &[selected, x_in, act_out, lora.selected_ids, lora.h1, lora.w1_b, lora.h3, lora.w3_b]),
-            PrimOp::MoeW2Combine { tokens, top_k, hidden, inter, flags, format, selected, weights, act_in, out } =>
-                Self::with(12, &[tokens, top_k, hidden, inter, 0, flags, format as u32], &[], &[selected, weights, act_in, out]),
+            PrimOp::MoeW2Combine { tokens, top_k, hidden, inter, flags, format, selected, weights, act_in, out, selected_ids } =>
+                Self::with(12, &[tokens, top_k, hidden, inter, 0, flags, format as u32], &[], &[selected, weights, act_in, out, selected_ids]),
             PrimOp::GreedyArgmax { vocab, tokens, logits, tiles_out } =>
                 Self::with(13, &[vocab, tokens], &[], &[logits, tiles_out]),
             PrimOp::LoraAdd { tokens, in_dim, out_dim, rank, flags, scale, x, a_bf16, b_bf16, tmp, y } =>
@@ -394,6 +394,7 @@ mod tests {
                 flags: 0, format: QuantFormat::Bf16,
                 selected: BufRef::new(0, 2048), weights: BufRef::new(0, 2560),
                 act_in: BufRef::new(0, 5120), out: BufRef::new(0, 6144),
+                selected_ids: BufRef::new(0, 3072),
             },
         ]).unwrap();
         assert_eq!(io.read_u32(4608).unwrap(), 0);
@@ -513,11 +514,175 @@ mod tests {
             flags: 0, format: QuantFormat::Bf16,
             selected: BufRef::new(0, 2048), weights: BufRef::new(0, 2560),
             act_in: BufRef::new(0, 5120), out: BufRef::new(0, 6144),
+            selected_ids: BufRef::new(0, 3072),
         });
         ops.moe_lora_a(1, 2, inter, rm, false, true, BufRef::new(0, 5120), BufRef::new(0, 3072), BufRef::new(0, 21504), BufRef::new(0, 25600));
         ops.barrier();
         ops.moe_lora_w2_add(1, 2, hidden, rm, true, PRIM_FLAG_BF16_ROUND, sc2, BufRef::new(0, 2560), BufRef::new(0, 3072), BufRef::new(0, 25600), BufRef::new(0, 23552), BufRef::new(0, 6144));
         backend.exec(&[&io], &slabs, BufRef::new(0, 4608), ops.as_slice()).unwrap();
         for (g, &wt) in io.read_f32(6144, hidden).unwrap().iter().zip(&want_moe) { assert!((g - wt).abs() < 1e-4, "moe_lora: {g} vs {wt}"); }
+    }
+
+    #[test]
+    fn metal_backend_split_kv_gqa_matches_cpu() {
+        let linear = Linear::new().expect("metal");
+        let backend: &dyn ComputeBackend = &MetalBackend::new(&linear);
+        // Exercise both HPT=3/hd=128 (with rel_bias + sinks + gate + bf16) and HPT=4/hd=256 (with gate)
+        // at n_kv = 260 (triggers Split-KV prim_gqa_split + prim_gqa_reduce!).
+        for &(nh, nkv, hd, d_rel, rel_ext, kv_fp16) in &[(6usize, 2usize, 128usize, 16usize, 64usize, false), (8, 2, 256, 0, 0, true)] {
+            let n_steps = 260usize;
+            let cfg = if d_rel > 0 {
+                GqaConfig::with_rel_bias(nh, nkv, hd, d_rel, rel_ext, None, kv_fp16)
+            } else {
+                GqaConfig::standard(nh, nkv, hd, None, 1.0 / (hd as f32).sqrt(), kv_fp16)
+            };
+            let mut cpu_gqa = GqaCache::new(cfg).unwrap();
+            let rel_proj: Vec<f32> = (0..d_rel * rel_ext).map(|i| ((i as f32) * 0.29).sin() * 0.15).collect();
+            let mut rel_proj_t = vec![0.0f32; d_rel * rel_ext];
+            for r in 0..d_rel { for d in 0..rel_ext { rel_proj_t[d * d_rel + r] = rel_proj[r * rel_ext + d]; } }
+
+            let kv_dim = nkv * hd;
+            let q_dim = nh * hd;
+            let kv_elem = if kv_fp16 { 2 } else { 4 };
+            let kv = backend.alloc_private(2 * 512 * kv_dim * kv_elem).unwrap();
+            backend.zero_buf(&kv).unwrap();
+            let mut io = backend.alloc_shared(262_144).unwrap();
+            if !rel_proj_t.is_empty() { io.write_f32(0, &rel_proj_t).unwrap(); }
+
+            let (mut sc, mut rl, mut want) = (Vec::new(), Vec::new(), vec![0.0f32; q_dim]);
+            let mut ops = OpStream::default();
+            // Fill KV cache up to pos = n_steps - 1; compare at last position (n_kv = 260 >= 128 -> Split-KV!).
+            let (q_off, k_off, v_off, r_off, s_off, g_off, o_off) = (16384, 32768, 49152, 65536, 81920, 98304, 114688);
+            for pos in 0..n_steps {
+                let k: Vec<f32> = (0..kv_dim).map(|i| ((pos * 7 + i) as f32 * 0.13).cos() * 0.6).collect();
+                let v: Vec<f32> = (0..kv_dim).map(|i| ((pos * 11 + i) as f32 * 0.17).sin() * 0.6).collect();
+                let q: Vec<f32> = (0..q_dim).map(|i| ((pos * 5 + i) as f32 * 0.11).sin() * 0.6).collect();
+                let r: Vec<f32> = (0..nh * d_rel).map(|i| ((pos * 3 + i) as f32 * 0.21).cos() * 0.4).collect();
+                let sinks: Vec<f32> = (0..nh).map(|h| -0.4 + h as f32 * 0.2).collect();
+                let gate: Vec<f32> = (0..q_dim).map(|i| ((i as f32) * 0.07).sin()).collect();
+                let rb = (d_rel > 0).then_some(RelBiasInput { states: &r, proj: &rel_proj });
+                let sk = (d_rel > 0).then_some(sinks.as_slice());
+                cpu_gqa.step_into(pos, &q, &k, &v, rb, sk, &mut sc, &mut rl, &mut want).unwrap();
+                if pos == n_steps - 1 {
+                    bf16_round_in_place(&mut want);
+                    for (a, &gl) in want.iter_mut().zip(&gate) { *a *= 1.0 / (1.0 + (-gl).exp()); }
+                    bf16_round_in_place(&mut want);
+                }
+                io.write_f32(k_off, &k).unwrap();
+                io.write_f32(v_off, &v).unwrap();
+                ops.clear();
+                ops.kv_write(1, nkv, hd, pos, 0, 512, kv_fp16, BufRef::new(0, k_off), BufRef::new(0, v_off), BufRef::new(1, 0));
+                if pos == n_steps - 1 {
+                    io.write_f32(q_off, &q).unwrap();
+                    if !r.is_empty() { io.write_f32(r_off, &r).unwrap(); }
+                    io.write_f32(s_off, &sinks).unwrap();
+                    io.write_f32(g_off, &gate).unwrap();
+                    ops.barrier();
+                    ops.gqa_attn(
+                        1, nh, nkv, hd, pos, 0, 512, kv_fp16, d_rel, rel_ext, PRIM_FLAG_BF16_ROUND, cfg.attn_scale,
+                        BufRef::new(0, q_off), BufRef::new(1, 0),
+                        if d_rel > 0 { BufRef::new(0, r_off) } else { BufRef::NONE },
+                        if d_rel > 0 { BufRef::new(0, 0) } else { BufRef::NONE },
+                        if d_rel > 0 { BufRef::new(0, s_off) } else { BufRef::NONE },
+                        BufRef::new(0, g_off), BufRef::new(0, o_off),
+                    );
+                }
+                backend.exec(&[&io, &kv], &[], BufRef::NONE, ops.as_slice()).unwrap();
+            }
+            let got = io.read_f32(o_off, q_dim).unwrap();
+            let tol = if kv_fp16 { 5e-3 } else { 2e-3 };
+            for (g, &wt) in got.iter().zip(&want) {
+                assert!((g - wt).abs() <= tol, "split-KV GQA (nh={nh}, hd={hd}, fp16={kv_fp16}): {g} vs {wt}");
+            }
+        }
+    }
+
+    #[test]
+    fn metal_backend_grouped_moe_mxfp4_matches_cpu() {
+        use crate::quant::{QuantFormat, QuantMatrix};
+        let linear = Linear::new().expect("metal");
+        let backend: &dyn ComputeBackend = &MetalBackend::new(&linear);
+        // 6 tokens x top_k=2 across 3 experts -> guarantees multi-token shared expert buckets
+        // (exercises prim_moe_bucket_slots + prim_moe_w13_grouped_mxfp4 + prim_moe_w2_grouped_mxfp4 + reduce!).
+        let (tokens, num_exp, top_k, hidden, inter) = (6usize, 3usize, 2usize, 256usize, 256usize);
+        let mut io = backend.alloc_shared(262_144).unwrap();
+        let (mut w13_bufs, mut w2_bufs, mut w13_deq, mut w2_deq) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut slots = [PrimExpertSlot::default(); 3];
+        for (e, slot) in slots.iter_mut().enumerate() {
+            let f13: Vec<f32> = (0..2 * inter * hidden).map(|i| (((e * 31 + i) as f32) * 0.07).sin() * 0.25).collect();
+            let f2: Vec<f32> = (0..hidden * inter).map(|i| (((e * 47 + i) as f32) * 0.11).cos() * 0.25).collect();
+            let q13 = QuantMatrix::from_f32(QuantFormat::MxFp4, 2 * inter, hidden, &f13).unwrap();
+            let q2 = QuantMatrix::from_f32(QuantFormat::MxFp4, hidden, inter, &f2).unwrap();
+            let mut b13 = backend.alloc_shared(q13.as_bytes().len()).unwrap();
+            let mut b2 = backend.alloc_shared(q2.as_bytes().len()).unwrap();
+            b13.write_bytes(0, q13.as_bytes()).unwrap();
+            b2.write_bytes(0, q2.as_bytes()).unwrap();
+            *slot = PrimExpertSlot {
+                w13_addr: b13.gpu_addr(), w2_addr: b2.gpu_addr(),
+                w13_tscale: 1.0, w2_tscale: 1.0,
+                w13_sc_off: q13.layout().scales_offset as u32, w2_sc_off: q2.layout().scales_offset as u32,
+            };
+            w13_deq.push(q13.dequantize_f32());
+            w2_deq.push(q2.dequantize_f32());
+            w13_bufs.push(b13);
+            w2_bufs.push(b2);
+        }
+        let logits: Vec<f32> = (0..tokens * num_exp).map(|i| ((i as f32) * 0.61).sin()).collect();
+        let bias = [0.1f32, -0.2, 0.3];
+        let x: Vec<f32> = (0..tokens * hidden).map(|i| ((i as f32) * 0.19).sin() * 0.8).collect();
+        let mut want = vec![0.0f32; tokens * hidden];
+        for t in 0..tokens {
+            let routed = route_biased_sigmoid(&logits[t * num_exp..(t + 1) * num_exp], &bias, top_k, 4.0).unwrap();
+            let xt = &x[t * hidden..(t + 1) * hidden];
+            for &(eid, weight) in &routed {
+                let gu: Vec<f32> = (0..2 * inter).map(|r| (0..hidden).map(|c| w13_deq[eid][r * hidden + c] * xt[c]).sum()).collect();
+                let mut act = vec![0.0f32; inter];
+                apply_situ_glu_interleaved(&gu, 4.0, 25.0, &mut act).unwrap();
+                for r in 0..hidden {
+                    want[t * hidden + r] += weight * (0..inter).map(|c| w2_deq[eid][r * inter + c] * act[c]).sum::<f32>();
+                }
+            }
+        }
+        let (o_log, o_bias, o_tbl, o_x, o_sel, o_wt, o_ids, o_miss, o_stop, o_act, o_out) =
+            (0, 256, 512, 1024, 16384, 17408, 18432, 19456, 20480, 24576, 49152);
+        io.write_f32(o_log, &logits).unwrap();
+        io.write_f32(o_bias, &bias).unwrap();
+        io.write_slots(o_tbl, &slots).unwrap();
+        io.write_f32(o_x, &x).unwrap();
+        io.write_u32(o_miss, 0).unwrap();
+        io.write_u32(o_stop, 0).unwrap();
+        let slabs: Vec<SlabRef> = w13_bufs.iter().chain(&w2_bufs)
+            .map(|b| SlabRef { raw_handle: MetalBackend::metal_ptr(b).unwrap() as usize }).collect();
+        let mut w13_lora = MoeW13Lora::NONE;
+        w13_lora.selected_ids = BufRef::new(0, o_ids);
+        backend.exec(&[&io], &slabs, BufRef::new(0, o_stop), &[
+            PrimOp::RouterTopK {
+                tokens: tokens as u32, num_experts: num_exp as u32, top_k: top_k as u32,
+                layer_id: 0, max_misses: 32, route_scale: 4.0,
+                logits: BufRef::new(0, o_log), bias: BufRef::new(0, o_bias), table: BufRef::new(0, o_tbl),
+                selected: BufRef::new(0, o_sel), weights: BufRef::new(0, o_wt),
+                selected_ids: BufRef::new(0, o_ids), miss_buf: BufRef::new(0, o_miss),
+            },
+            PrimOp::Barrier,
+            PrimOp::MoeW13Act {
+                tokens: tokens as u32, top_k: top_k as u32, hidden: hidden as u32, inter: inter as u32,
+                act_mode: MoeActMode::SiTuInterleaved, flags: 0, format: QuantFormat::MxFp4,
+                beta_gate: 4.0, beta_up: 25.0,
+                selected: BufRef::new(0, o_sel), x_in: BufRef::new(0, o_x), act_out: BufRef::new(0, o_act),
+                lora: w13_lora,
+            },
+            PrimOp::Barrier,
+            PrimOp::MoeW2Combine {
+                tokens: tokens as u32, top_k: top_k as u32, hidden: hidden as u32, inter: inter as u32,
+                flags: 0, format: QuantFormat::MxFp4,
+                selected: BufRef::new(0, o_sel), weights: BufRef::new(0, o_wt),
+                act_in: BufRef::new(0, o_act), out: BufRef::new(0, o_out),
+                selected_ids: BufRef::new(0, o_ids),
+            },
+        ]).unwrap();
+        assert_eq!(io.read_u32(o_stop).unwrap(), 0);
+        for (g, &wt) in io.read_f32(o_out, tokens * hidden).unwrap().iter().zip(&want) {
+            assert!((g - wt).abs() < 1e-4, "grouped MXFP4 MoE: {g} vs {wt}");
+        }
     }
 }

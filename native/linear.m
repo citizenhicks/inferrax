@@ -130,6 +130,7 @@ static void report(char *error, size_t capacity, NSString *message) {
     uint32_t act_quant; // 0=Off, 1=Auto, 2=Int8, 3=Fp8, 4=MxFp4
     bool has_metal40;
     bool has_metal41;
+    bool has_native_nax;
     EmlxPrivPool *priv_pool;
     id<MTLComputePipelineState> pipelines[PipelineCount];
     id<MTLComputePipelineState> u4_nax_128;
@@ -229,6 +230,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
         linear->act_quant = 1u; // Auto
         linear->has_metal40 = false;
         linear->has_metal41 = false;
+        linear->has_native_nax = [device supportsFamily:(MTLGPUFamily)1010];
         linear->priv_pool = [EmlxPrivPool new];
         linear->priv_pool->bufs = [NSMutableArray array];
         NSString *source = [NSString stringWithUTF8String:shader_source];

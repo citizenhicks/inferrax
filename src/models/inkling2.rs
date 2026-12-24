@@ -904,12 +904,12 @@ fn emit_moe_step(
     });
     ops.barrier();
     let mut w13_lora = MoeW13Lora::NONE;
+    w13_lora.selected_ids = sel_ids;
     if let Some(m1) = gl.moe_loras[0] {
         ops.moe_lora_a(m, tk, h, m1.rank, m1.shared_a, false, mlp_normed, sel_ids, BufRef::new(lora_idx, m1.a_off), h1_buf);
         w13_lora.w1_rank = m1.rank as u32;
         w13_lora.w1_scale = m1.scale;
         w13_lora.flags |= u32::from(m1.shared_a) | (u32::from(m1.shared_b) << 1);
-        w13_lora.selected_ids = sel_ids;
         w13_lora.h1 = h1_buf;
         w13_lora.w1_b = BufRef::new(lora_idx, m1.b_off);
     }
@@ -918,7 +918,6 @@ fn emit_moe_step(
         w13_lora.w3_rank = m3.rank as u32;
         w13_lora.w3_scale = m3.scale;
         w13_lora.flags |= (u32::from(m3.shared_a) << 2) | (u32::from(m3.shared_b) << 3);
-        w13_lora.selected_ids = sel_ids;
         w13_lora.h3 = h3_buf;
         w13_lora.w3_b = BufRef::new(lora_idx, m3.b_off);
     }
@@ -934,6 +933,7 @@ fn emit_moe_step(
         ops.push(PrimOp::MoeW2Combine {
             tokens: m as u32, top_k: tk as u32, hidden: h as u32, inter: inter as u32,
             flags: 0, format: gl.w2_fmt, selected: sel_slots, weights: sel_weights, act_in: moe_act, out: mlp_out,
+            selected_ids: sel_ids,
         });
         ops.moe_lora_a(m, tk, inter, m2.rank, m2.shared_a, true, moe_act, sel_ids, BufRef::new(lora_idx, m2.a_off), h2_buf);
         ops.barrier();
@@ -942,6 +942,7 @@ fn emit_moe_step(
         ops.push(PrimOp::MoeW2Combine {
             tokens: m as u32, top_k: tk as u32, hidden: h as u32, inter: inter as u32,
             flags: PRIM_FLAG_BF16_ROUND, format: gl.w2_fmt, selected: sel_slots, weights: sel_weights, act_in: moe_act, out: mlp_out,
+            selected_ids: sel_ids,
         });
     }
     ops.barrier();

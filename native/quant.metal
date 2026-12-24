@@ -20,6 +20,7 @@
 
 constant uint QUANT_M_TILE [[function_constant(2)]];
 constant bool QUANT_X_F16 [[function_constant(3)]];
+constant bool QUANT_K_TAIL256 [[function_constant(4)]];
 
 struct QuantMatParams {
     uint M;
@@ -392,6 +393,215 @@ inline void quant_q512_unpack16_8b_f4(uint4 pk, thread float4 &w0, thread float4
 }
 
 template <int FMT>
+inline void quant_q512_4b_step(device const uchar *A, uint K, uint M, uint m0, uint col, uint lane,
+                               device const uint2 *w0, device const uint2 *w1,
+                               device const uint2 *w2, device const uint2 *w3,
+                               device const uchar *s0, device const uchar *s1,
+                               device const uchar *s2, device const uchar *s3,
+                               thread float (&acc)[4][4]) {
+    uint wi = (col >> 4) + lane;
+    ulong k_off = ulong(col) + ulong(lane) * 16ul;
+    uint2 p0 = w0[wi], p1 = w1[wi], p2 = w2[wi], p3 = w3[wi];
+    float sc0 = 1.0f, sc1 = 1.0f, sc2 = 1.0f, sc3 = 1.0f;
+    if constexpr (FMT == 10) {
+        sc0 = float(kQuantFp8E4M3[s0[wi]]);
+        sc1 = float(kQuantFp8E4M3[s1[wi]]);
+        sc2 = float(kQuantFp8E4M3[s2[wi]]);
+        sc3 = float(kQuantFp8E4M3[s3[wi]]);
+    } else if constexpr (FMT == 6 || FMT == 8) {
+        uint gi = (col >> 5) + (lane >> 1);
+        sc0 = quant_ue8m0_to_float(s0[gi]);
+        sc1 = quant_ue8m0_to_float(s1[gi]);
+        sc2 = quant_ue8m0_to_float(s2[gi]);
+        sc3 = quant_ue8m0_to_float(s3[gi]);
+    }
+    if (QUANT_M_TILE == 1u) {
+        ulong ao = ulong(m0) * K + k_off;
+        float4 xa = quant_load_x_f4(A, ao);
+        float4 xb = quant_load_x_f4(A, ao + 4);
+        float4 xc = quant_load_x_f4(A, ao + 8);
+        float4 xd = quant_load_x_f4(A, ao + 12);
+        half4 wa, wb, wc, wd;
+        quant_q512_unpack16_h4<FMT>(p0, wa, wb, wc, wd);
+        float d0 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
+        quant_q512_unpack16_h4<FMT>(p1, wa, wb, wc, wd);
+        float d1 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
+        quant_q512_unpack16_h4<FMT>(p2, wa, wb, wc, wd);
+        float d2 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
+        quant_q512_unpack16_h4<FMT>(p3, wa, wb, wc, wd);
+        float d3 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
+        if constexpr (FMT == 11) {
+            acc[0][0] += d0; acc[0][1] += d1; acc[0][2] += d2; acc[0][3] += d3;
+        } else {
+            acc[0][0] = fma(d0, sc0, acc[0][0]);
+            acc[0][1] = fma(d1, sc1, acc[0][1]);
+            acc[0][2] = fma(d2, sc2, acc[0][2]);
+            acc[0][3] = fma(d3, sc3, acc[0][3]);
+        }
+    } else {
+        uint2 ps[4] = {p0, p1, p2, p3};
+        float scs[4] = {sc0, sc1, sc2, sc3};
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; ++r) {
+            half4 wa, wb, wc, wd;
+            quant_q512_unpack16_h4<FMT>(ps[r], wa, wb, wc, wd);
+            float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < QUANT_M_TILE; ++i) {
+                uint mr = min(m0 + i, M - 1);
+                ulong ao = ulong(mr) * K + k_off;
+                float d = dot(fa, quant_load_x_f4(A, ao))
+                        + dot(fb, quant_load_x_f4(A, ao + 4))
+                        + dot(fc, quant_load_x_f4(A, ao + 8))
+                        + dot(fd, quant_load_x_f4(A, ao + 12));
+                if constexpr (FMT == 11) acc[i][r] += d;
+                else acc[i][r] = fma(d, scs[r], acc[i][r]);
+            }
+        }
+    }
+}
+
+inline void quant_q512_i4g64_step(device const uchar *A, uint K, uint M, uint m0, uint col, uint lane,
+                                  ulong p_stride,
+                                  device const uint2 *w0, device const uint2 *w1,
+                                  device const uint2 *w2, device const uint2 *w3,
+                                  device const bfloat *s0, device const bfloat *b0,
+                                  thread float (&acc)[4][4]) {
+    uint wi = (col >> 4) + lane;
+    uint gi = (col >> 6) + (lane >> 2);
+    ulong k_off = ulong(col) + ulong(lane) * 16ul;
+    uint2 ps[4] = {w0[wi], w1[wi], w2[wi], w3[wi]};
+    float scs[4] = {float(s0[gi]), float(s0[p_stride + gi]), float(s0[2u * p_stride + gi]), float(s0[3u * p_stride + gi])};
+    float bis[4] = {float(b0[gi]), float(b0[p_stride + gi]), float(b0[2u * p_stride + gi]), float(b0[3u * p_stride + gi])};
+    float sx[4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < QUANT_M_TILE; ++i) {
+        uint mr = min(m0 + i, M - 1);
+        ulong ao = ulong(mr) * K + k_off;
+        float4 xa = quant_load_x_f4(A, ao);
+        float4 xb = quant_load_x_f4(A, ao + 4);
+        float4 xc = quant_load_x_f4(A, ao + 8);
+        float4 xd = quant_load_x_f4(A, ao + 12);
+        sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
+              + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
+    }
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < 4; ++r) {
+        half4 wa, wb, wc, wd;
+        quant_q512_unpack16_h4<5>(ps[r], wa, wb, wc, wd);
+        float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < QUANT_M_TILE; ++i) {
+            uint mr = min(m0 + i, M - 1);
+            ulong ao = ulong(mr) * K + k_off;
+            float d = dot(fa, quant_load_x_f4(A, ao))
+                    + dot(fb, quant_load_x_f4(A, ao + 4))
+                    + dot(fc, quant_load_x_f4(A, ao + 8))
+                    + dot(fd, quant_load_x_f4(A, ao + 12));
+            acc[i][r] = fma(d, scs[r], fma(sx[i], bis[r], acc[i][r]));
+        }
+    }
+}
+
+template <int FMT>
+inline void quant_q512_8b_step(device const uchar *A, uint K, uint M, uint m0, uint col, uint lane,
+                               ulong p_stride,
+                               device const uint4 *w0, device const uint4 *w1,
+                               device const uint4 *w2, device const uint4 *w3,
+                               device const uchar *s0, device const uchar *s1,
+                               device const uchar *s2, device const uchar *s3,
+                               device const bfloat *sb0, device const bfloat *bb0,
+                               thread float (&acc)[4][4]) {
+    uint wi = (col >> 4) + lane;
+    ulong k_off = ulong(col) + ulong(lane) * 16ul;
+    uint4 p0 = w0[wi], p1 = w1[wi], p2 = w2[wi], p3 = w3[wi];
+    float sc0 = 1.0f, sc1 = 1.0f, sc2 = 1.0f, sc3 = 1.0f;
+    float bi0 = 0.0f, bi1 = 0.0f, bi2 = 0.0f, bi3 = 0.0f;
+    if constexpr (FMT == 2) {
+        uint gi = (col >> 6) + (lane >> 2);
+        sc0 = float(sb0[gi]);                 bi0 = float(bb0[gi]);
+        sc1 = float(sb0[p_stride + gi]);      bi1 = float(bb0[p_stride + gi]);
+        sc2 = float(sb0[2u * p_stride + gi]); bi2 = float(bb0[2u * p_stride + gi]);
+        sc3 = float(sb0[3u * p_stride + gi]); bi3 = float(bb0[3u * p_stride + gi]);
+    } else if constexpr (FMT == 4 || FMT == 7) {
+        uint gi = (col >> 5) + (lane >> 1);
+        sc0 = quant_ue8m0_to_float(s0[gi]);
+        sc1 = quant_ue8m0_to_float(s1[gi]);
+        sc2 = quant_ue8m0_to_float(s2[gi]);
+        sc3 = quant_ue8m0_to_float(s3[gi]);
+    }
+    if (QUANT_M_TILE == 1u) {
+        ulong ao = ulong(m0) * K + k_off;
+        float4 xa = quant_load_x_f4(A, ao);
+        float4 xb = quant_load_x_f4(A, ao + 4);
+        float4 xc = quant_load_x_f4(A, ao + 8);
+        float4 xd = quant_load_x_f4(A, ao + 12);
+        float sx = 0.0f;
+        if constexpr (FMT == 2) {
+            sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
+               + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
+        }
+        float4 wa, wb, wc, wd;
+        quant_q512_unpack16_8b_f4<FMT>(p0, wa, wb, wc, wd);
+        float d0 = dot(wa, xa) + dot(wb, xb) + dot(wc, xc) + dot(wd, xd);
+        quant_q512_unpack16_8b_f4<FMT>(p1, wa, wb, wc, wd);
+        float d1 = dot(wa, xa) + dot(wb, xb) + dot(wc, xc) + dot(wd, xd);
+        quant_q512_unpack16_8b_f4<FMT>(p2, wa, wb, wc, wd);
+        float d2 = dot(wa, xa) + dot(wb, xb) + dot(wc, xc) + dot(wd, xd);
+        quant_q512_unpack16_8b_f4<FMT>(p3, wa, wb, wc, wd);
+        float d3 = dot(wa, xa) + dot(wb, xb) + dot(wc, xc) + dot(wd, xd);
+        if constexpr (FMT == 3 || FMT == 9) {
+            acc[0][0] += d0; acc[0][1] += d1; acc[0][2] += d2; acc[0][3] += d3;
+        } else if constexpr (FMT == 2) {
+            acc[0][0] = fma(d0, sc0, fma(sx, bi0, acc[0][0]));
+            acc[0][1] = fma(d1, sc1, fma(sx, bi1, acc[0][1]));
+            acc[0][2] = fma(d2, sc2, fma(sx, bi2, acc[0][2]));
+            acc[0][3] = fma(d3, sc3, fma(sx, bi3, acc[0][3]));
+        } else {
+            acc[0][0] = fma(d0, sc0, acc[0][0]);
+            acc[0][1] = fma(d1, sc1, acc[0][1]);
+            acc[0][2] = fma(d2, sc2, acc[0][2]);
+            acc[0][3] = fma(d3, sc3, acc[0][3]);
+        }
+    } else {
+        uint4 ps[4] = {p0, p1, p2, p3};
+        float scs[4] = {sc0, sc1, sc2, sc3};
+        float bis[4] = {bi0, bi1, bi2, bi3};
+        float sx[4];
+        if constexpr (FMT == 2) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < QUANT_M_TILE; ++i) {
+                uint mr = min(m0 + i, M - 1);
+                ulong ao = ulong(mr) * K + k_off;
+                float4 xa = quant_load_x_f4(A, ao);
+                float4 xb = quant_load_x_f4(A, ao + 4);
+                float4 xc = quant_load_x_f4(A, ao + 8);
+                float4 xd = quant_load_x_f4(A, ao + 12);
+                sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
+                      + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; ++r) {
+            float4 wa, wb, wc, wd;
+            quant_q512_unpack16_8b_f4<FMT>(ps[r], wa, wb, wc, wd);
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < QUANT_M_TILE; ++i) {
+                uint mr = min(m0 + i, M - 1);
+                ulong ao = ulong(mr) * K + k_off;
+                float d = dot(wa, quant_load_x_f4(A, ao))
+                        + dot(wb, quant_load_x_f4(A, ao + 4))
+                        + dot(wc, quant_load_x_f4(A, ao + 8))
+                        + dot(wd, quant_load_x_f4(A, ao + 12));
+                if constexpr (FMT == 3 || FMT == 9) acc[i][r] += d;
+                else if constexpr (FMT == 2) acc[i][r] = fma(d, scs[r], fma(sx[i], bis[r], acc[i][r]));
+                else acc[i][r] = fma(d, scs[r], acc[i][r]);
+            }
+        }
+    }
+}
+
+template <int FMT>
 inline void quant_simt_quads512_impl(device const uchar *A,
                                      device const uchar *W,
                                      device const uchar *S,
@@ -410,9 +620,7 @@ inline void quant_simt_quads512_impl(device const uchar *A,
     }
 
     if constexpr (FMT == 6 || FMT == 8 || FMT == 10 || FMT == 11) {
-        // 4-bit block/row-scaled formats (MXINT4, MXFP4, NVFP4, Int4Row):
-        // 256B coalesced uint2 weight loads + 2x-rate half4 dot + FP32 scale accumulation!
-        ulong w8_stride = ulong(K) >> 4; // uint2 per row
+        ulong w8_stride = ulong(K) >> 4;
         auto w0 = reinterpret_cast<device const uint2 *>(W + ulong(row0) * (ulong(K) >> 1));
         auto w1 = w0 + w8_stride;
         auto w2 = w1 + w8_stride;
@@ -423,72 +631,14 @@ inline void quant_simt_quads512_impl(device const uchar *A,
         device const uchar *s2 = s1 + s_stride;
         device const uchar *s3 = s2 + s_stride;
 
-        for (uint col = 0u; col < K; col += 512u) {
-            uint wi = (col >> 4) + lane;
-            ulong k_off = ulong(col) + ulong(lane) * 16ul;
-            uint2 p0 = w0[wi], p1 = w1[wi], p2 = w2[wi], p3 = w3[wi];
-            float sc0 = 1.0f, sc1 = 1.0f, sc2 = 1.0f, sc3 = 1.0f;
-            if constexpr (FMT == 10) {
-                sc0 = float(kQuantFp8E4M3[s0[wi]]);
-                sc1 = float(kQuantFp8E4M3[s1[wi]]);
-                sc2 = float(kQuantFp8E4M3[s2[wi]]);
-                sc3 = float(kQuantFp8E4M3[s3[wi]]);
-            } else if constexpr (FMT == 6 || FMT == 8) {
-                uint gi = (col >> 5) + (lane >> 1);
-                sc0 = quant_ue8m0_to_float(s0[gi]);
-                sc1 = quant_ue8m0_to_float(s1[gi]);
-                sc2 = quant_ue8m0_to_float(s2[gi]);
-                sc3 = quant_ue8m0_to_float(s3[gi]);
-            }
-            if (QUANT_M_TILE == 1u) {
-                ulong ao = ulong(m0) * K + k_off;
-                float4 xa = quant_load_x_f4(A, ao);
-                float4 xb = quant_load_x_f4(A, ao + 4);
-                float4 xc = quant_load_x_f4(A, ao + 8);
-                float4 xd = quant_load_x_f4(A, ao + 12);
-                half4 wa, wb, wc, wd;
-                quant_q512_unpack16_h4<FMT>(p0, wa, wb, wc, wd);
-                float d0 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
-                quant_q512_unpack16_h4<FMT>(p1, wa, wb, wc, wd);
-                float d1 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
-                quant_q512_unpack16_h4<FMT>(p2, wa, wb, wc, wd);
-                float d2 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
-                quant_q512_unpack16_h4<FMT>(p3, wa, wb, wc, wd);
-                float d3 = dot(float4(wa), xa) + dot(float4(wb), xb) + dot(float4(wc), xc) + dot(float4(wd), xd);
-                if constexpr (FMT == 11) {
-                    acc[0][0] += d0; acc[0][1] += d1; acc[0][2] += d2; acc[0][3] += d3;
-                } else {
-                    acc[0][0] = fma(d0, sc0, acc[0][0]);
-                    acc[0][1] = fma(d1, sc1, acc[0][1]);
-                    acc[0][2] = fma(d2, sc2, acc[0][2]);
-                    acc[0][3] = fma(d3, sc3, acc[0][3]);
-                }
-            } else {
-                // Full FP32 dot product avoids FP16 intermediate overflow (>65504) on
-                // large outlier activations while keeping 4-row weight reuse across M=2..4.
-                uint2 ps[4] = {p0, p1, p2, p3};
-                float scs[4] = {sc0, sc1, sc2, sc3};
-                #pragma clang loop unroll(full)
-                for (uint r = 0; r < 4; ++r) {
-                    half4 wa, wb, wc, wd;
-                    quant_q512_unpack16_h4<FMT>(ps[r], wa, wb, wc, wd);
-                    float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
-                    #pragma clang loop unroll(full)
-                    for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                        uint mr = min(m0 + i, p.M - 1);
-                        ulong ao = ulong(mr) * K + k_off;
-                        float d = dot(fa, quant_load_x_f4(A, ao))
-                                + dot(fb, quant_load_x_f4(A, ao + 4))
-                                + dot(fc, quant_load_x_f4(A, ao + 8))
-                                + dot(fd, quant_load_x_f4(A, ao + 12));
-                        if constexpr (FMT == 11) acc[i][r] += d;
-                        else acc[i][r] = fma(d, scs[r], acc[i][r]);
-                    }
-                }
-            }
+        uint col = 0u;
+        for (; col + 512u <= K; col += 512u) {
+            quant_q512_4b_step<FMT>(A, K, p.M, m0, col, lane, w0, w1, w2, w3, s0, s1, s2, s3, acc);
+        }
+        if (QUANT_K_TAIL256 && col + 256u <= K && lane < 16u) {
+            quant_q512_4b_step<FMT>(A, K, p.M, m0, col, lane, w0, w1, w2, w3, s0, s1, s2, s3, acc);
         }
     } else if constexpr (FMT == 5) {
-        // Int4Affine g64: 256B uint2 weight loads + shared sx across 4 rows!
         ulong w8_stride = ulong(K) >> 4;
         ulong p_stride = ulong(K) >> 6;
         auto w0 = reinterpret_cast<device const uint2 *>(W + ulong(row0) * (ulong(K) >> 1));
@@ -497,53 +647,16 @@ inline void quant_simt_quads512_impl(device const uchar *A,
         auto w3 = w2 + w8_stride;
         auto s0 = reinterpret_cast<device const bfloat *>(S) + ulong(row0) * p_stride;
         auto b0 = reinterpret_cast<device const bfloat *>(B) + ulong(row0) * p_stride;
-        uint lg = lane >> 2;
 
-        for (uint col = 0u; col < K; col += 512u) {
-            uint wi = (col >> 4) + lane;
-            uint gi = (col >> 6) + lg;
-            ulong k_off = ulong(col) + ulong(lane) * 16ul;
-            uint2 p0 = w0[wi], p1 = w1[wi], p2 = w2[wi], p3 = w3[wi];
-            float sc0 = float(s0[gi]),                 bi0 = float(b0[gi]);
-            float sc1 = float(s0[p_stride + gi]),      bi1 = float(b0[p_stride + gi]);
-            float sc2 = float(s0[2u * p_stride + gi]), bi2 = float(b0[2u * p_stride + gi]);
-            float sc3 = float(s0[3u * p_stride + gi]), bi3 = float(b0[3u * p_stride + gi]);
-            uint2 ps[4] = {p0, p1, p2, p3};
-            float scs[4] = {sc0, sc1, sc2, sc3};
-            float bis[4] = {bi0, bi1, bi2, bi3};
-            float sx[4];
-            #pragma clang loop unroll(full)
-            for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                uint mr = min(m0 + i, p.M - 1);
-                ulong ao = ulong(mr) * K + k_off;
-                float4 xa = quant_load_x_f4(A, ao);
-                float4 xb = quant_load_x_f4(A, ao + 4);
-                float4 xc = quant_load_x_f4(A, ao + 8);
-                float4 xd = quant_load_x_f4(A, ao + 12);
-                sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
-                      + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
-            }
-            #pragma clang loop unroll(full)
-            for (uint r = 0; r < 4; ++r) {
-                half4 wa, wb, wc, wd;
-                quant_q512_unpack16_h4<FMT>(ps[r], wa, wb, wc, wd);
-                float4 fa = float4(wa), fb = float4(wb), fc = float4(wc), fd = float4(wd);
-                #pragma clang loop unroll(full)
-                for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                    uint mr = min(m0 + i, p.M - 1);
-                    ulong ao = ulong(mr) * K + k_off;
-                    float d = dot(fa, quant_load_x_f4(A, ao))
-                            + dot(fb, quant_load_x_f4(A, ao + 4))
-                            + dot(fc, quant_load_x_f4(A, ao + 8))
-                            + dot(fd, quant_load_x_f4(A, ao + 12));
-                    acc[i][r] = fma(d, scs[r], fma(sx[i], bis[r], acc[i][r]));
-                }
-            }
+        uint col = 0u;
+        for (; col + 512u <= K; col += 512u) {
+            quant_q512_i4g64_step(A, K, p.M, m0, col, lane, p_stride, w0, w1, w2, w3, s0, b0, acc);
+        }
+        if (QUANT_K_TAIL256 && col + 256u <= K && lane < 16u) {
+            quant_q512_i4g64_step(A, K, p.M, m0, col, lane, p_stride, w0, w1, w2, w3, s0, b0, acc);
         }
     } else if constexpr (FMT == 2 || FMT == 3 || FMT == 4 || FMT == 7 || FMT == 9) {
-        // 8-bit formats (Int8Affine, Int8Row, MxInt8, MxFp8, NvFp8):
-        // 512B coalesced uint4 weight loads + full FP32 dot + hoisted decode across M = 2..4!
-        ulong w16_stride = ulong(K) >> 4; // uint4 per row
+        ulong w16_stride = ulong(K) >> 4;
         auto w0 = reinterpret_cast<device const uint4 *>(W + ulong(row0) * ulong(K));
         auto w1 = w0 + w16_stride;
         auto w2 = w1 + w16_stride;
@@ -557,95 +670,12 @@ inline void quant_simt_quads512_impl(device const uchar *A,
         auto sb0 = reinterpret_cast<device const bfloat *>(S) + ulong(row0) * p_stride;
         auto bb0 = reinterpret_cast<device const bfloat *>(B) + ulong(row0) * p_stride;
 
-        for (uint col = 0u; col < K; col += 512u) {
-            uint wi = (col >> 4) + lane;
-            ulong k_off = ulong(col) + ulong(lane) * 16ul;
-            uint4 p0 = w0[wi], p1 = w1[wi], p2 = w2[wi], p3 = w3[wi];
-            float sc0 = 1.0f, sc1 = 1.0f, sc2 = 1.0f, sc3 = 1.0f;
-            float bi0 = 0.0f, bi1 = 0.0f, bi2 = 0.0f, bi3 = 0.0f;
-            if constexpr (FMT == 2) {
-                uint gi = (col >> 6) + (lane >> 2);
-                sc0 = float(sb0[gi]);                 bi0 = float(bb0[gi]);
-                sc1 = float(sb0[p_stride + gi]);      bi1 = float(bb0[p_stride + gi]);
-                sc2 = float(sb0[2u * p_stride + gi]); bi2 = float(bb0[2u * p_stride + gi]);
-                sc3 = float(sb0[3u * p_stride + gi]); bi3 = float(bb0[3u * p_stride + gi]);
-            } else if constexpr (FMT == 4 || FMT == 7) {
-                uint gi = (col >> 5) + (lane >> 1);
-                sc0 = quant_ue8m0_to_float(s0[gi]);
-                sc1 = quant_ue8m0_to_float(s1[gi]);
-                sc2 = quant_ue8m0_to_float(s2[gi]);
-                sc3 = quant_ue8m0_to_float(s3[gi]);
-            }
-            if (QUANT_M_TILE == 1u) {
-                ulong ao = ulong(m0) * K + k_off;
-                float4 xa = quant_load_x_f4(A, ao);
-                float4 xb = quant_load_x_f4(A, ao + 4);
-                float4 xc = quant_load_x_f4(A, ao + 8);
-                float4 xd = quant_load_x_f4(A, ao + 12);
-                float sx = 0.0f;
-                if constexpr (FMT == 2) {
-                    sx = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
-                       + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
-                }
-                float4 wa, wb, wc, wd;
-                quant_q512_unpack16_8b_f4<FMT>(p0, wa, wb, wc, wd);
-                float d0 = dot(wa, xa) + dot(wb, xb) + dot(wc, xc) + dot(wd, xd);
-                quant_q512_unpack16_8b_f4<FMT>(p1, wa, wb, wc, wd);
-                float d1 = dot(wa, xa) + dot(wb, xb) + dot(wc, xc) + dot(wd, xd);
-                quant_q512_unpack16_8b_f4<FMT>(p2, wa, wb, wc, wd);
-                float d2 = dot(wa, xa) + dot(wb, xb) + dot(wc, xc) + dot(wd, xd);
-                quant_q512_unpack16_8b_f4<FMT>(p3, wa, wb, wc, wd);
-                float d3 = dot(wa, xa) + dot(wb, xb) + dot(wc, xc) + dot(wd, xd);
-                if constexpr (FMT == 3 || FMT == 9) {
-                    acc[0][0] += d0; acc[0][1] += d1; acc[0][2] += d2; acc[0][3] += d3;
-                } else if constexpr (FMT == 2) {
-                    acc[0][0] = fma(d0, sc0, fma(sx, bi0, acc[0][0]));
-                    acc[0][1] = fma(d1, sc1, fma(sx, bi1, acc[0][1]));
-                    acc[0][2] = fma(d2, sc2, fma(sx, bi2, acc[0][2]));
-                    acc[0][3] = fma(d3, sc3, fma(sx, bi3, acc[0][3]));
-                } else {
-                    acc[0][0] = fma(d0, sc0, acc[0][0]);
-                    acc[0][1] = fma(d1, sc1, acc[0][1]);
-                    acc[0][2] = fma(d2, sc2, acc[0][2]);
-                    acc[0][3] = fma(d3, sc3, acc[0][3]);
-                }
-            } else {
-                uint4 ps[4] = {p0, p1, p2, p3};
-                float scs[4] = {sc0, sc1, sc2, sc3};
-                float bis[4] = {bi0, bi1, bi2, bi3};
-                float sx[4];
-                if constexpr (FMT == 2) {
-                    #pragma clang loop unroll(full)
-                    for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                        uint mr = min(m0 + i, p.M - 1);
-                        ulong ao = ulong(mr) * K + k_off;
-                        float4 xa = quant_load_x_f4(A, ao);
-                        float4 xb = quant_load_x_f4(A, ao + 4);
-                        float4 xc = quant_load_x_f4(A, ao + 8);
-                        float4 xd = quant_load_x_f4(A, ao + 12);
-                        sx[i] = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w))
-                              + ((xc.x + xc.y) + (xc.z + xc.w)) + ((xd.x + xd.y) + (xd.z + xd.w));
-                    }
-                }
-                #pragma clang loop unroll(full)
-                for (uint r = 0; r < 4; ++r) {
-                    float4 wa, wb, wc, wd;
-                    quant_q512_unpack16_8b_f4<FMT>(ps[r], wa, wb, wc, wd);
-                    #pragma clang loop unroll(full)
-                    for (uint i = 0; i < QUANT_M_TILE; ++i) {
-                        uint mr = min(m0 + i, p.M - 1);
-                        ulong ao = ulong(mr) * K + k_off;
-                        float4 xa = quant_load_x_f4(A, ao);
-                        float4 xb = quant_load_x_f4(A, ao + 4);
-                        float4 xc = quant_load_x_f4(A, ao + 8);
-                        float4 xd = quant_load_x_f4(A, ao + 12);
-                        float d = dot(wa, xa) + dot(wb, xb) + dot(wc, xc) + dot(wd, xd);
-                        if constexpr (FMT == 3 || FMT == 9) acc[i][r] += d;
-                        else if constexpr (FMT == 2) acc[i][r] = fma(d, scs[r], fma(sx[i], bis[r], acc[i][r]));
-                        else acc[i][r] = fma(d, scs[r], acc[i][r]);
-                    }
-                }
-            }
+        uint col = 0u;
+        for (; col + 512u <= K; col += 512u) {
+            quant_q512_8b_step<FMT>(A, K, p.M, m0, col, lane, p_stride, w0, w1, w2, w3, s0, s1, s2, s3, sb0, bb0, acc);
+        }
+        if (QUANT_K_TAIL256 && col + 256u <= K && lane < 16u) {
+            quant_q512_8b_step<FMT>(A, K, p.M, m0, col, lane, p_stride, w0, w1, w2, w3, s0, s1, s2, s3, sb0, bb0, acc);
         }
     } else {
         // 16-bit dense formats (FP16, BF16): 4 rows/SIMD, 16 elems/lane (32B/lane)!
@@ -783,6 +813,264 @@ DEF_QUANT_SIMT_Q512_SCALED(quant_simt_q512_mxfp4,    8)
 DEF_QUANT_SIMT_Q512_SCALED(quant_simt_q512_nvfp8,    9)
 DEF_QUANT_SIMT_Q512_SCALED(quant_simt_q512_nvfp4,   10)
 DEF_QUANT_SIMT_Q512_SCALED(quant_simt_q512_int4_row,11)
+
+// ============================================================================
+// 1c. PORTABLE METAL 3+ SIMDGROUP_MATRIX (8x8) TILED GEMM (BM=64/32, BN=64, BK=64)
+//     - Runs on Apple M1-M4 (Metal 3) and whenever stop_addr != 0 (e.g. MoE miss
+//       guard) or clamp_scale != 0; zero separate activation cast pass needed.
+//     - 4-thread contiguous row loads (64 elems/row per K-tile) + 4x4 HMMA pipes
+//       matching prefill.metal's 16 KiB SRAM tiling for full M1-M4 throughput.
+// ============================================================================
+
+template <int BM>
+inline void quant_sgmm_load_a_bmx64(device const uchar *A, threadgroup half *A_tg,
+                                    int m0, int m_len, int k, uint K, uint x_f16, uint tid) {
+    uint r_base = tid >> 2;        // 0..31
+    uint chunk  = tid & 3u;        // 0..3 (16 elems each = 4 x half4)
+    uint col_off = uint(k) + chunk * 16u;
+    constexpr uint PASSES = (BM <= 32) ? 1u : 2u;
+    #pragma clang loop unroll(full)
+    for (uint pass = 0u; pass < PASSES; ++pass) {
+        uint r = r_base + pass * 32u;
+        threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(A_tg + r * 64u + chunk * 16u);
+        if (int(r) < m_len) {
+            ulong elem_off = ulong(m0 + int(r)) * K + col_off;
+            if (x_f16 != 0u) {
+                auto src4 = reinterpret_cast<device const half4 *>(
+                    reinterpret_cast<device const half *>(A) + elem_off);
+                dst4[0] = src4[0]; dst4[1] = src4[1]; dst4[2] = src4[2]; dst4[3] = src4[3];
+            } else {
+                auto src4 = reinterpret_cast<device const float4 *>(
+                    reinterpret_cast<device const float *>(A) + elem_off);
+                dst4[0] = half4(clamp(src4[0], -65504.0f, 65504.0f));
+                dst4[1] = half4(clamp(src4[1], -65504.0f, 65504.0f));
+                dst4[2] = half4(clamp(src4[2], -65504.0f, 65504.0f));
+                dst4[3] = half4(clamp(src4[3], -65504.0f, 65504.0f));
+            }
+        } else {
+            dst4[0] = half4(0.0h); dst4[1] = half4(0.0h);
+            dst4[2] = half4(0.0h); dst4[3] = half4(0.0h);
+        }
+    }
+}
+
+template <int FMT>
+inline void quant_sgmm_load_b_64x64(device const uchar *W, device const uchar *S,
+                                    device const uchar *B, threadgroup half *B_tg,
+                                    int n0, uint N, int k, uint K, uint tid) {
+    uint r_base = tid >> 2;        // 0..31
+    uint chunk  = tid & 3u;        // 0..3 (16 elems each; 4 threads read 64 contiguous elems/row)
+    uint wi16   = (uint(k) >> 4) + chunk;
+    ulong w_stride = quant_row_stride_bytes<FMT>(K);
+    ulong s_stride = quant_scale_row_stride_bytes<FMT>(K);
+    #pragma clang loop unroll(full)
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        uint r = r_base + pass * 32u;
+        uint row = uint(n0) + r;
+        threadgroup half4 *dst4 = reinterpret_cast<threadgroup half4 *>(B_tg + r * 64u + chunk * 16u);
+        if (row >= N) {
+            dst4[0] = half4(0.0h); dst4[1] = half4(0.0h);
+            dst4[2] = half4(0.0h); dst4[3] = half4(0.0h);
+            continue;
+        }
+        device const uchar *w_row = W + ulong(row) * w_stride;
+        device const uchar *s_row = S + ulong(row) * s_stride;
+        device const uchar *b_row = B + ulong(row) * s_stride;
+
+        if constexpr (FMT == 0) {
+            auto src4 = reinterpret_cast<device const half4 *>(w_row) + (ulong(wi16) << 2);
+            dst4[0] = src4[0]; dst4[1] = src4[1]; dst4[2] = src4[2]; dst4[3] = src4[3];
+        } else if constexpr (FMT == 1) {
+            auto src = reinterpret_cast<device const uint2 *>(w_row) + (ulong(wi16) << 2);
+            dst4[0] = half4(float4(as_type<bfloat4>(src[0])));
+            dst4[1] = half4(float4(as_type<bfloat4>(src[1])));
+            dst4[2] = half4(float4(as_type<bfloat4>(src[2])));
+            dst4[3] = half4(float4(as_type<bfloat4>(src[3])));
+        } else if constexpr (FMT == 8 || FMT == 10 || FMT == 6 || FMT == 11) {
+            uint2 pk = reinterpret_cast<device const uint2 *>(w_row)[wi16];
+            half4 w0, w1, w2, w3;
+            quant_q512_unpack16_h4<FMT>(pk, w0, w1, w2, w3);
+            if constexpr (FMT == 11) {
+                dst4[0] = w0; dst4[1] = w1; dst4[2] = w2; dst4[3] = w3;
+            } else {
+                half sc = (FMT == 10) ? kQuantFp8E4M3[s_row[wi16]]
+                                      : half(quant_ue8m0_to_float(s_row[(uint(k) >> 5) + (chunk >> 1)]));
+                dst4[0] = w0 * sc; dst4[1] = w1 * sc; dst4[2] = w2 * sc; dst4[3] = w3 * sc;
+            }
+        } else if constexpr (FMT == 5) {
+            uint2 pk = reinterpret_cast<device const uint2 *>(w_row)[wi16];
+            uint gi = uint(k) >> 6;
+            half sc = half(float(reinterpret_cast<device const bfloat *>(s_row)[gi]));
+            half bi = half(float(reinterpret_cast<device const bfloat *>(b_row)[gi]));
+            half4 w0, w1, w2, w3;
+            quant_q512_unpack16_h4<5>(pk, w0, w1, w2, w3);
+            dst4[0] = fma(w0, sc, bi); dst4[1] = fma(w1, sc, bi);
+            dst4[2] = fma(w2, sc, bi); dst4[3] = fma(w3, sc, bi);
+        } else {
+            uint4 pk = reinterpret_cast<device const uint4 *>(w_row)[wi16];
+            float4 w0, w1, w2, w3;
+            quant_q512_unpack16_8b_f4<FMT>(pk, w0, w1, w2, w3);
+            if constexpr (FMT == 3 || FMT == 9) {
+                dst4[0] = half4(w0); dst4[1] = half4(w1); dst4[2] = half4(w2); dst4[3] = half4(w3);
+            } else if constexpr (FMT == 2) {
+                uint gi = uint(k) >> 6;
+                float sc = float(reinterpret_cast<device const bfloat *>(s_row)[gi]);
+                float bi = float(reinterpret_cast<device const bfloat *>(b_row)[gi]);
+                dst4[0] = half4(fma(w0, sc, bi)); dst4[1] = half4(fma(w1, sc, bi));
+                dst4[2] = half4(fma(w2, sc, bi)); dst4[3] = half4(fma(w3, sc, bi));
+            } else {
+                float sc = quant_ue8m0_to_float(s_row[(uint(k) >> 5) + (chunk >> 1)]);
+                dst4[0] = half4(w0 * sc); dst4[1] = half4(w1 * sc);
+                dst4[2] = half4(w2 * sc); dst4[3] = half4(w3 * sc);
+            }
+        }
+    }
+}
+
+template <int FMT, int BM>
+inline void quant_sgmm_bmx64_impl(device const uchar *A,
+                                  device const uchar *W,
+                                  device const uchar *S,
+                                  device const uchar *B,
+                                  device uchar *C,
+                                  constant QuantMatParams &p,
+                                  threadgroup float4 *smem,
+                                  uint2 tgid, uint tid, uint sg) {
+    int n0 = int(tgid.x) * 64, m0 = int(tgid.y) * BM;
+    int n_rem = min(64, int(p.N) - n0), m_len = min(BM, int(p.M) - m0);
+    if (quant_stopped(p) || n_rem <= 0 || m_len <= 0) return;
+
+    threadgroup half *A_tg = reinterpret_cast<threadgroup half *>(smem);
+    threadgroup half *B_tg = A_tg + uint(BM) * 64u;
+
+    constexpr uint IM = uint(BM) / 16u;
+    simdgroup_float8x8 acc[IM][4];
+    #pragma clang loop unroll(full)
+    for (uint im = 0u; im < IM; ++im) {
+        #pragma clang loop unroll(full)
+        for (uint in = 0u; in < 4u; ++in) {
+            acc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    uint sg_m = (sg >> 1) * (uint(BM) / 2u);
+    uint sg_n = (sg & 1u) * 32u;
+    for (int k = 0; k < int(p.K); k += 64) {
+        quant_sgmm_load_a_bmx64<BM>(A, A_tg, m0, m_len, k, p.K, p.x_f16, tid);
+        quant_sgmm_load_b_64x64<FMT>(W, S, B, B_tg, n0, p.N, k, p.K, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < 64u; kk += 8u) {
+            simdgroup_half8x8 a[IM], b[4];
+            #pragma clang loop unroll(full)
+            for (uint im = 0u; im < IM; ++im) {
+                simdgroup_load(a[im], A_tg + (sg_m + im * 8u) * 64u + kk, 64u);
+            }
+            #pragma clang loop unroll(full)
+            for (uint in = 0u; in < 4u; ++in) {
+                simdgroup_load(b[in], B_tg + (sg_n + in * 8u) * 64u + kk, 64u, ulong2(0, 0), true);
+            }
+            #pragma clang loop unroll(full)
+            for (uint im = 0u; im < IM; ++im) {
+                #pragma clang loop unroll(full)
+                for (uint in = 0u; in < 4u; ++in) {
+                    simdgroup_multiply_accumulate(acc[im][in], a[im], b[in], acc[im][in]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float *C_tg = reinterpret_cast<threadgroup float *>(smem);
+    #pragma clang loop unroll(full)
+    for (uint im = 0u; im < IM; ++im) {
+        #pragma clang loop unroll(full)
+        for (uint in = 0u; in < 4u; ++in) {
+            simdgroup_store(acc[im][in], C_tg + (sg_m + im * 8u) * 64u + (sg_n + in * 8u), 64u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint total = uint(m_len) * 64u;
+    for (uint idx = tid; idx < total; idx += 128u) {
+        uint r = idx >> 6;
+        uint c = idx & 63u;
+        if (int(c) < n_rem) {
+            float v = C_tg[idx];
+            if constexpr (FMT == 3 || FMT == 9 || FMT == 11) {
+                v *= reinterpret_cast<device const float *>(S)[uint(n0) + c];
+            } else if constexpr (FMT == 10) {
+                v *= p.tensor_scale;
+            }
+            v = quant_maybe_clamp(v, p.clamp_scale);
+            quant_store_y(C, ulong(m0 + int(r)) * p.N + uint(n0) + c, v, p.out_f16);
+        }
+    }
+}
+
+#define DEF_QUANT_SGMM_DENSE(NAME, FMT, BM, SMEM4) \
+kernel void NAME(device const uchar *A [[buffer(0)]], \
+                 device const uchar *W [[buffer(1)]], \
+                 device uchar *C [[buffer(2)]], \
+                 constant QuantMatParams &p [[buffer(3)]], \
+                 uint2 tgid [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]], \
+                 uint sg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup float4 smem[SMEM4]; \
+    quant_sgmm_bmx64_impl<FMT, BM>(A, W, W, W, C, p, smem, tgid, tid, sg); \
+}
+
+#define DEF_QUANT_SGMM_SCALED(NAME, FMT, BM, SMEM4) \
+kernel void NAME(device const uchar *A [[buffer(0)]], \
+                 device const uchar *W [[buffer(1)]], \
+                 device const uchar *S [[buffer(2)]], \
+                 device uchar *C [[buffer(3)]], \
+                 constant QuantMatParams &p [[buffer(4)]], \
+                 uint2 tgid [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]], \
+                 uint sg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup float4 smem[SMEM4]; \
+    quant_sgmm_bmx64_impl<FMT, BM>(A, W, S, S, C, p, smem, tgid, tid, sg); \
+}
+
+#define DEF_QUANT_SGMM_AFFINE(NAME, FMT, BM, SMEM4) \
+kernel void NAME(device const uchar *A [[buffer(0)]], \
+                 device const uchar *W [[buffer(1)]], \
+                 device const uchar *S [[buffer(2)]], \
+                 device const uchar *B [[buffer(3)]], \
+                 device uchar *C [[buffer(4)]], \
+                 constant QuantMatParams &p [[buffer(5)]], \
+                 uint2 tgid [[threadgroup_position_in_grid]], \
+                 uint tid [[thread_index_in_threadgroup]], \
+                 uint sg [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup float4 smem[SMEM4]; \
+    quant_sgmm_bmx64_impl<FMT, BM>(A, W, S, B, C, p, smem, tgid, tid, sg); \
+}
+
+DEF_QUANT_SGMM_DENSE (quant_sgmm_32x64_fp16,     0, 32, 768)
+DEF_QUANT_SGMM_DENSE (quant_sgmm_32x64_bf16,     1, 32, 768)
+DEF_QUANT_SGMM_AFFINE(quant_sgmm_32x64_int8_g64, 2, 32, 768)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_32x64_int8_row, 3, 32, 768)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_32x64_mxint8,   4, 32, 768)
+DEF_QUANT_SGMM_AFFINE(quant_sgmm_32x64_int4_g64, 5, 32, 768)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_32x64_mxint4,   6, 32, 768)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_32x64_mxfp8,    7, 32, 768)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_32x64_mxfp4,    8, 32, 768)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_32x64_nvfp8,    9, 32, 768)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_32x64_nvfp4,   10, 32, 768)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_32x64_int4_row,11, 32, 768)
+
+DEF_QUANT_SGMM_DENSE (quant_sgmm_64x64_fp16,     0, 64, 1024)
+DEF_QUANT_SGMM_DENSE (quant_sgmm_64x64_bf16,     1, 64, 1024)
+DEF_QUANT_SGMM_AFFINE(quant_sgmm_64x64_int8_g64, 2, 64, 1024)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_64x64_int8_row, 3, 64, 1024)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_64x64_mxint8,   4, 64, 1024)
+DEF_QUANT_SGMM_AFFINE(quant_sgmm_64x64_int4_g64, 5, 64, 1024)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_64x64_mxint4,   6, 64, 1024)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_64x64_mxfp8,    7, 64, 1024)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_64x64_mxfp4,    8, 64, 1024)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_64x64_nvfp8,    9, 64, 1024)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_64x64_nvfp4,   10, 64, 1024)
+DEF_QUANT_SGMM_SCALED(quant_sgmm_64x64_int4_row,11, 64, 1024)
 
 #define DEF_QUANT_SIMT_DENSE(NAME, FMT) \
 kernel void NAME(device const uchar *A [[buffer(0)]], \

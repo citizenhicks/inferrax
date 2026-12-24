@@ -163,9 +163,9 @@ New architectures plug in without modifying `Decoder`, `Scheduler`, `Server`, or
 
 ## Repository layout
 
-- `src/backend/`, `native/primitives.{metal,inc}` — hardware-agnostic `ComputeBackend` trait + single-command-buffer Metal primitive engine (including dense & stacked-MoE LoRA primitives).
+- `src/backend/`, `native/primitives.{metal,inc}` — hardware-agnostic `ComputeBackend` trait + single-command-buffer Metal primitive engine (vectorized `float4` norms/ops, GQA-grouped Split-KV FlashAttention, GPU-bucketed expert-deduplicated MoE prefill, and dense/stacked-MoE LoRA primitives).
 - `src/lora.rs`, `src/models/`, `src/primitives/` — validated PEFT LoRA loader, pluggable `ModelBackend` registry (`inkling2`, `muse_glimmer`), and reusable neural network primitives.
-- `src/quant.rs`, `native/quant.{metal,inc}` — 12-format weight quantization + dynamic activation quant + Metal 4.1 NAX & 4-row SIMD kernels (shared across all models).
+- `src/quant.rs`, `native/quant.{metal,inc}` — 12-format weight quantization + dynamic activation quant + Metal 4.1 NAX (M5+), portable Metal 3+ `simdgroup_matrix` (`64x64x64` / `32x64x64`) prefill, and 4-row SIMD `q512` (`K % 256`) decode kernels shared across all models.
 - `src/experts.rs`, `src/checkpoint.rs` — zero-copy mmap SafeTensors loader, on-load requantization, and bounded SLRU GPU expert slab pool.
 - `src/scheduler.rs`, `vendor/surgecore/` — eSurge continuous batching, multi-checkpoint rolling prefix cache with rollback, and speculative verification.
 - `src/dflash2.rs`, `native/dflash2.{metal,inc}` — independent Rust/Metal DFlash2 draft model runtime with adaptive Dinkelbach depth sizing.
@@ -176,7 +176,7 @@ New architectures plug in without modifying `Decoder`, `Scheduler`, `Server`, or
 
 ```bash
 cargo test --release --locked -p surgecore        # 52 scheduler core tests
-cargo test --release --locked --lib --tests       # 237 Rust + Metal GPU + plug-in tests
+cargo test --release --locked --lib --tests       # 246 Rust + Metal GPU + plug-in tests
 ```
 
 ## License

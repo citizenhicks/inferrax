@@ -111,11 +111,16 @@ static inline bool quant_layout_offsets(uint32_t fmt, uint32_t rows, uint32_t co
     return true;
 }
 
-static id<MTLComputePipelineState> quant_get_pso(EmlxLinear *linear, NSString *name,
-                                                 uint32_t m_tile, bool x_f16) {
-    NSString *key = m_tile
-        ? [NSString stringWithFormat:@"%@#%u#%u", name, m_tile, x_f16 ? 1u : 0u]
-        : name;
+static id<MTLComputePipelineState> quant_get_pso_ex(EmlxLinear *linear, NSString *name,
+                                                    uint32_t m_tile, bool x_f16, int k_tail256) {
+    NSString *key = name;
+    if (m_tile) {
+        if (k_tail256 >= 0) {
+            key = [NSString stringWithFormat:@"%@#%u#%u#%d", name, m_tile, x_f16 ? 1u : 0u, k_tail256];
+        } else {
+            key = [NSString stringWithFormat:@"%@#%u#%u", name, m_tile, x_f16 ? 1u : 0u];
+        }
+    }
     @synchronized(linear->quant_psos) {
         id<MTLComputePipelineState> cached = linear->quant_psos[key];
         if (cached) return cached;
@@ -124,6 +129,10 @@ static id<MTLComputePipelineState> quant_get_pso(EmlxLinear *linear, NSString *n
             MTLFunctionConstantValues *vals = [MTLFunctionConstantValues new];
             [vals setConstantValue:&m_tile type:MTLDataTypeUInt atIndex:2];
             [vals setConstantValue:&x_f16 type:MTLDataTypeBool atIndex:3];
+            if (k_tail256 >= 0) {
+                bool tail = (k_tail256 != 0);
+                [vals setConstantValue:&tail type:MTLDataTypeBool atIndex:4];
+            }
             fn = [linear->library newFunctionWithName:name constantValues:vals error:nil];
         } else {
             fn = [linear->library newFunctionWithName:name];
@@ -133,6 +142,11 @@ static id<MTLComputePipelineState> quant_get_pso(EmlxLinear *linear, NSString *n
         if (pso) linear->quant_psos[key] = pso;
         return pso;
     }
+}
+
+static id<MTLComputePipelineState> quant_get_pso(EmlxLinear *linear, NSString *name,
+                                                 uint32_t m_tile, bool x_f16) {
+    return quant_get_pso_ex(linear, name, m_tile, x_f16, -1);
 }
 
 static void quant_prewarm(EmlxLinear *linear, uint32_t fmt) {
@@ -166,8 +180,8 @@ static void quant_prewarm(EmlxLinear *linear, uint32_t fmt) {
             (void)quant_get_pso(linear, simt, m, true);
         }
         if (simt_q512 && m <= 4) {
-            (void)quant_get_pso(linear, simt_q512, m, false);
-            (void)quant_get_pso(linear, simt_q512, m, true);
+            (void)quant_get_pso_ex(linear, simt_q512, m, false, 0);
+            (void)quant_get_pso_ex(linear, simt_q512, m, true, 0);
         }
         if (simt_k4) {
             (void)quant_get_pso(linear, simt_k4, m, false);
@@ -263,7 +277,7 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
     uint32_t nax_min_rows = is_fp8 ? 512u : 1024u;
     bool simt_wide_k_win = !is_fp8 && cols >= 8192u && rows <= 2048u && inputs <= 6u;
     bool want_nax = (force_mode == 2) ||
-                    (force_mode == 0 && !out_f16 && !simt_wide_k_win && rows >= nax_min_rows && inputs >= nax_min_m);
+                    (force_mode == 0 && linear->has_native_nax && !out_f16 && !simt_wide_k_win && rows >= nax_min_rows && inputs >= nax_min_m);
     if (want_nax && !out_f16 && stop_addr == 0u && clamp_scale == 0.0f &&
         quant_nax_supported_shape(linear, fmt, rows, cols)) {
         uint32_t aq = linear->act_quant;
@@ -507,14 +521,59 @@ static bool encode_quant_matmul_ex(EmlxLinear *linear, id<MTLComputeCommandEncod
         }
     }
 
+    // Portable Metal 3+ simdgroup_matrix (64x64x64 / 32x64x64) tiled GEMM for M >= 24 on Apple
+    // M1-M4 (where Metal 4.1 NAX is software-emulated) and whenever stop_addr != 0 or clamp_scale != 0.
+    uint32_t sgmm_bm = (inputs > 32u && rows > 4096u) ? 64u : 32u;
+    uint32_t sgmm_tgs = ((rows + 63u) / 64u) * ((inputs + sgmm_bm - 1u) / sgmm_bm);
+    if (force_mode == 0 && inputs >= 24u && rows >= 256u && sgmm_tgs >= 24u && (cols % 64u) == 0u) {
+        NSString *sgmm_name = nil;
+        bool bm64 = (sgmm_bm == 64u);
+        switch (fmt) {
+            case QuantFmtFp16:       sgmm_name = bm64 ? @"quant_sgmm_64x64_fp16"     : @"quant_sgmm_32x64_fp16"; break;
+            case QuantFmtBf16:       sgmm_name = bm64 ? @"quant_sgmm_64x64_bf16"     : @"quant_sgmm_32x64_bf16"; break;
+            case QuantFmtInt8Affine: sgmm_name = bm64 ? @"quant_sgmm_64x64_int8_g64" : @"quant_sgmm_32x64_int8_g64"; break;
+            case QuantFmtInt8Row:    sgmm_name = bm64 ? @"quant_sgmm_64x64_int8_row" : @"quant_sgmm_32x64_int8_row"; break;
+            case QuantFmtMxInt8:     sgmm_name = bm64 ? @"quant_sgmm_64x64_mxint8"   : @"quant_sgmm_32x64_mxint8"; break;
+            case QuantFmtInt4Affine: sgmm_name = bm64 ? @"quant_sgmm_64x64_int4_g64" : @"quant_sgmm_32x64_int4_g64"; break;
+            case QuantFmtMxInt4:     sgmm_name = bm64 ? @"quant_sgmm_64x64_mxint4"   : @"quant_sgmm_32x64_mxint4"; break;
+            case QuantFmtMxFp8:      sgmm_name = bm64 ? @"quant_sgmm_64x64_mxfp8"    : @"quant_sgmm_32x64_mxfp8"; break;
+            case QuantFmtMxFp4:      sgmm_name = bm64 ? @"quant_sgmm_64x64_mxfp4"    : @"quant_sgmm_32x64_mxfp4"; break;
+            case QuantFmtNvFp8:      sgmm_name = bm64 ? @"quant_sgmm_64x64_nvfp8"    : @"quant_sgmm_32x64_nvfp8"; break;
+            case QuantFmtNvFp4:      sgmm_name = bm64 ? @"quant_sgmm_64x64_nvfp4"    : @"quant_sgmm_32x64_nvfp4"; break;
+            case QuantFmtInt4Row:    sgmm_name = bm64 ? @"quant_sgmm_64x64_int4_row" : @"quant_sgmm_32x64_int4_row"; break;
+            default: break;
+        }
+        id<MTLComputePipelineState> p_sgmm = sgmm_name ? quant_get_pso(linear, sgmm_name, 0, false) : nil;
+        if (p_sgmm) {
+            QuantMatParams p = {inputs, rows, cols, x_f16, out_f16, 1u, tensor_scale, 1.0f, stop_addr, clamp_scale, 0u};
+            [enc setComputePipelineState:p_sgmm];
+            [enc setBuffer:x_buf offset:x_off atIndex:0];
+            [enc setBuffer:w_buf offset:w_off atIndex:1];
+            if (fmt == QuantFmtFp16 || fmt == QuantFmtBf16) {
+                [enc setBuffer:y_buf offset:y_off atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+            } else if (fmt == QuantFmtInt4Affine || fmt == QuantFmtInt8Affine) {
+                [enc setBuffer:w_buf offset:sc_off atIndex:2];
+                [enc setBuffer:w_buf offset:bi_off atIndex:3];
+                [enc setBuffer:y_buf offset:y_off atIndex:4];
+                [enc setBytes:&p length:sizeof(p) atIndex:5];
+            } else {
+                [enc setBuffer:w_buf offset:sc_off atIndex:2];
+                [enc setBuffer:y_buf offset:y_off atIndex:3];
+                [enc setBytes:&p length:sizeof(p) atIndex:4];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake((rows + 63u) / 64u, (inputs + sgmm_bm - 1u) / sgmm_bm, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return true;
+        }
+    }
+
 simt_fallback:
     if (force_mode == 2) return false;
     {
         bool use_k4 = (rows <= 1024u && cols >= 1024u && (cols % 128u) == 0u &&
                        inputs <= (rows <= 512u ? 8u : 4u));
-        bool q512_align = (fmt == QuantFmtFp16 || fmt == QuantFmtBf16)
-            ? ((cols % 256u) == 0u)
-            : ((cols % 512u) == 0u);
+        bool q512_align = (cols % 256u) == 0u;
         bool use_q512 = (!use_k4 && rows >= 1024u && (rows % 4u) == 0u &&
                          cols >= 512u && q512_align && inputs <= 8u);
         uint32_t m_tile = use_q512 ? (inputs >= 4u ? 4u : inputs)
@@ -570,7 +629,9 @@ simt_fallback:
                 default: return false;
             }
         }
-        id<MTLComputePipelineState> pso = quant_get_pso(linear, kname, m_tile, x_f16 != 0u);
+        id<MTLComputePipelineState> pso = use_q512
+            ? quant_get_pso_ex(linear, kname, m_tile, x_f16 != 0u, (cols % 512u) != 0u ? 1 : 0)
+            : quant_get_pso(linear, kname, m_tile, x_f16 != 0u);
         if (!pso) return false;
         QuantMatParams p = {inputs, rows, cols, x_f16, out_f16, 1u, tensor_scale, 1.0f, stop_addr, clamp_scale, 0u};
         [enc setComputePipelineState:pso];

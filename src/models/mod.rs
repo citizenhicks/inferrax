@@ -19,7 +19,7 @@ use std::any::Any;
 use std::rc::Rc;
 
 pub(crate) const CPU_PREFILL_TILE: usize = 8;
-pub(crate) const GPU_MAX_TILE: usize = 16;
+pub(crate) const GPU_MAX_TILE: usize = 64;
 
 /// Prompt-boundary snapshot opaque to [`crate::Decoder`], downcast by its owning backend.
 pub(crate) struct PluginPromptSnap {

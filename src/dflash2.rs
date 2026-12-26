@@ -1034,7 +1034,9 @@ impl DFlash2 {
             return Err("unsupported DFlash2 head/conv/selector dimensions".into());
         }
 
-        let embed_base = if target.has("language_model.model.embed_tokens.weight") {
+        let embed_base = if target.has("model.language_model.embed_tokens.weight") {
+            "model.language_model.embed_tokens"
+        } else if target.has("language_model.model.embed_tokens.weight") {
             "language_model.model.embed_tokens"
         } else {
             "model.embed_tokens"

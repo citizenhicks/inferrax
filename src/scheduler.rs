@@ -237,7 +237,7 @@ impl<'a> Scheduler<'a> {
         // when the core admits a request, never for the whole waiting queue.
         let mut decoder = checkpoint.decoder_with_max_model_len(max_model_len)?;
         if lookahead >= Qwen4::BATCH_ROWS || (lookahead != 0 && !decoder.can_verify()) {
-            return Err("lookahead requires resident Qwen4, Mistral5, or Inkling2 attention and at most fifteen drafts".into());
+            return Err("lookahead requires resident Qwen4, Mistral5, Inkling2, or MuseGlimmer attention and at most fifteen drafts".into());
         }
         let builtin_mtp = dflash.is_none() && lookahead > 0 && decoder.has_builtin_mtp();
         let vocab = decoder.vocab_size() as u32;

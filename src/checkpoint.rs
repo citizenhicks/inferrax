@@ -2378,21 +2378,40 @@ impl Checkpoint {
             .map_or(vocab, |v| (v as usize).min(vocab))
     }
 
-    /// Optional input embedding RMSNorm weight + eps (used by Inkling-2 checkpoints).
+    /// Optional input embedding RMSNorm weight + eps (Inkling-2 weighted `embed_norm`,
+    /// or Muse-Glimmer unweighted RMSNorm on embeddings).
     pub fn embed_norm_weights(&self) -> Result<Option<(Vec<f32>, f32)>, String> {
         let name = if self.has("language_model.model.embed_norm.weight") {
-            "language_model.model.embed_norm.weight"
+            Some("language_model.model.embed_norm.weight")
         } else if self.has("model.embed_norm.weight") {
-            "model.embed_norm.weight"
+            Some("model.embed_norm.weight")
         } else {
-            return Ok(None);
+            None
         };
-        let eps = self
+        if let Some(name) = name {
+            let eps = self
+                .text()
+                .get("rms_norm_eps")
+                .and_then(Value::as_f64)
+                .unwrap_or(1e-6) as f32;
+            return Ok(Some((self.values(name)?, eps)));
+        }
+        let is_mg = self
             .text()
-            .get("rms_norm_eps")
-            .and_then(Value::as_f64)
-            .unwrap_or(1e-6) as f32;
-        Ok(Some((self.values(name)?, eps)))
+            .get("model_type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| matches!(t, "muse_glimmer" | "muse_glimmer_text"));
+        if is_mg {
+            if let Some(h) = self.text().get("hidden_size").and_then(Value::as_u64) {
+                let eps = self
+                    .text()
+                    .get("rms_norm_eps")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1e-5) as f32;
+                return Ok(Some((vec![1.0f32; h as usize], eps)));
+            }
+        }
+        Ok(None)
     }
 
     /// Returns true if `path` is a DFlash2 draft checkpoint (`config.json` with

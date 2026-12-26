@@ -231,6 +231,7 @@ pub(crate) struct OpsLogitParams {
     pub vocab: u32,
     pub unpadded_vocab: u32,
     pub softcap: f32,
+    pub scale: f32,
 }
 
 #[repr(C)]
@@ -254,7 +255,7 @@ pub(crate) struct OpsQkRopeParams {
     pub has_norm: u32,
     pub eps: f32,
     pub rope_theta: f32,
-    pub pad0: u32,
+    pub scale: f32,
 }
 
 #[repr(C)]
@@ -276,7 +277,7 @@ pub(crate) struct OpsBatchHeadParams {
     pub write_f16: u32,
     pub softcap: f32,
     pub n_tiles: u32,
-    pub pad0: u32,
+    pub logit_scale: f32,
 }
 
 #[repr(C)]
@@ -481,7 +482,7 @@ impl OpsTape {
             b: [OpsBuf::NULL; 12],
             proj: NativeProjection::zeroed(),
             p: OpsParamsUnion {
-                logit: OpsLogitParams { vocab: 0, unpadded_vocab: 0, softcap: 0.0 },
+                logit: OpsLogitParams { vocab: 0, unpadded_vocab: 0, softcap: 0.0, scale: 1.0 },
             },
         }
     }
@@ -1604,6 +1605,20 @@ impl OpsTape {
         unpadded_vocab: usize,
         softcap: f32,
     ) {
+        self.logit_scale_softcap_greedy(logits, win_ids, win_vals, vocab, unpadded_vocab, 1.0, softcap);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn logit_scale_softcap_greedy(
+        &mut self,
+        logits: OpsBuf,
+        win_ids: OpsBuf,
+        win_vals: OpsBuf,
+        vocab: usize,
+        unpadded_vocab: usize,
+        scale: f32,
+        softcap: f32,
+    ) {
         let mut c = Self::blank(OP_LOGIT_SOFTCAP_GREEDY);
         c.b[0] = logits;
         c.b[1] = win_ids;
@@ -1613,6 +1628,7 @@ impl OpsTape {
                 vocab: vocab as u32,
                 unpadded_vocab: unpadded_vocab as u32,
                 softcap,
+                scale,
             },
         };
         self.cmds.push(c);
@@ -1620,6 +1636,7 @@ impl OpsTape {
 
     /// Fused LM head + optional softcap + tile argmax (avoids writing full logits
     /// when only the greedy token ID is needed; falls back seamlessly for non-affine4).
+    #[allow(clippy::too_many_arguments)]
     pub fn lm_head_greedy(
         &mut self,
         proj: NativeProjection,
@@ -1629,6 +1646,25 @@ impl OpsTape {
         logits_fallback: OpsBuf,
         vocab: usize,
         unpadded_vocab: usize,
+        softcap: f32,
+    ) {
+        self.lm_head_greedy_scaled(
+            proj, x_f32, win_ids, win_vals, logits_fallback, vocab, unpadded_vocab, 1.0, softcap,
+        );
+    }
+
+    /// Fused LM head + optional logit scale + softcap + tile argmax.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_greedy_scaled(
+        &mut self,
+        proj: NativeProjection,
+        x_f32: OpsBuf,
+        win_ids: OpsBuf,
+        win_vals: OpsBuf,
+        logits_fallback: OpsBuf,
+        vocab: usize,
+        unpadded_vocab: usize,
+        scale: f32,
         softcap: f32,
     ) {
         let mut c = Self::blank(OP_LM_HEAD_GREEDY);
@@ -1642,6 +1678,7 @@ impl OpsTape {
                 vocab: vocab as u32,
                 unpadded_vocab: unpadded_vocab as u32,
                 softcap,
+                scale,
             },
         };
         self.cmds.push(c);
@@ -1691,19 +1728,42 @@ impl OpsTape {
         eps: f32,
         rope_theta: f32,
     ) {
+        let mode = u32::from(gamma.is_some());
+        self.qk_norm_rope_ex(buf, gamma, None, count, n_heads, head_dim, base_pos, mode, eps, rope_theta, 1.0);
+    }
+
+    /// In-place per-head RMSNorm (`norm_mode`: 0=none, 1=weighted `gamma`, 2=unweighted)
+    /// + optional scale + optional NeoX half-split RoPE (`rope_theta <= 0.0` skips rotation)
+    /// + optional speculative `tree_meta` positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_ex(
+        &mut self,
+        buf: OpsBuf,
+        gamma: Option<OpsBuf>,
+        tree_meta: Option<OpsBuf>,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+        base_pos: usize,
+        norm_mode: u32,
+        eps: f32,
+        rope_theta: f32,
+        scale: f32,
+    ) {
         let mut c = Self::blank(OP_QK_NORM_ROPE);
         c.b[0] = buf;
         c.b[1] = gamma.unwrap_or(OpsBuf::NULL);
+        c.b[2] = tree_meta.unwrap_or(OpsBuf::NULL);
         c.p = OpsParamsUnion {
             qk_rope: OpsQkRopeParams {
                 count: count as u32,
                 n_heads: n_heads as u32,
                 head_dim: head_dim as u32,
                 base_pos: base_pos as u32,
-                has_norm: u32::from(gamma.is_some()),
+                has_norm: norm_mode,
                 eps,
                 rope_theta,
-                pad0: 0,
+                scale,
             },
         };
         self.cmds.push(c);
@@ -1864,6 +1924,32 @@ impl OpsTape {
         softcap: f32,
         n_tiles_stride: usize,
     ) {
+        self.lm_head_batch_scaled(
+            proj, x_f32, x_h, x_sum, win_ids, win_vals, logits_f16, logits_fallback,
+            count, cols, vocab, unpadded_vocab, write_f16, 1.0, softcap, n_tiles_stride,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_batch_scaled(
+        &mut self,
+        proj: NativeProjection,
+        x_f32: OpsBuf,
+        x_h: OpsBuf,
+        x_sum: OpsBuf,
+        win_ids: Option<OpsBuf>,
+        win_vals: Option<OpsBuf>,
+        logits_f16: Option<OpsBuf>,
+        logits_fallback: OpsBuf,
+        count: usize,
+        cols: usize,
+        vocab: usize,
+        unpadded_vocab: usize,
+        write_f16: bool,
+        logit_scale: f32,
+        softcap: f32,
+        n_tiles_stride: usize,
+    ) {
         let mut c = Self::blank(OP_LM_HEAD_BATCH);
         c.proj = proj;
         c.b[0] = x_f32;
@@ -1882,7 +1968,7 @@ impl OpsTape {
                 write_f16: u32::from(write_f16),
                 softcap,
                 n_tiles: n_tiles_stride as u32,
-                pad0: 0,
+                logit_scale,
             },
         };
         self.cmds.push(c);

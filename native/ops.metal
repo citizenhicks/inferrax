@@ -1312,6 +1312,7 @@ struct OpsAff4GreedyParams {
     uint unpadded_vocab;
     uint cols;
     float softcap;
+    float scale;
 };
 
 // Fused Affine 4-bit g64 LM Head + optional logit softcap + tile argmax (0 logit buffer writeback!).
@@ -1431,6 +1432,10 @@ kernel void ops_affine4_greedy_head(device const float *x [[buffer(0)]],
         a0 = simd_sum(a0);
         if (v1) a1 = simd_sum(a1);
         if (lane == 0u) {
+            if (p.scale > 0.0f && p.scale != 1.0f) {
+                a0 *= p.scale;
+                if (v1) a1 *= p.scale;
+            }
             if (p.softcap > 0.0f) {
                 a0 = ops_tanh(a0 / p.softcap) * p.softcap;
                 if (v1) a1 = ops_tanh(a1 / p.softcap) * p.softcap;
@@ -12152,9 +12157,10 @@ struct OpsLogitParams {
     uint vocab;
     uint unpadded_vocab;
     float softcap;
+    float scale;
 };
 
-// Apply optional logit softcapping (`tanh(x / cap) * cap`) and parallel greedy argmax over `0..unpadded_vocab`.
+// Apply optional logit scale & softcapping (`tanh(x * scale / cap) * cap`) and parallel greedy argmax over `0..unpadded_vocab`.
 kernel void ops_logit_softcap_greedy(device float *logits [[buffer(0)]],
                                      device uint *win_ids [[buffer(1)]],
                                      device float *win_vals [[buffer(2)]],
@@ -12168,12 +12174,18 @@ kernel void ops_logit_softcap_greedy(device float *logits [[buffer(0)]],
     uint start = tgid * 512u;
     float best_v = -1e30f;
     uint best_i = 0u;
+    bool has_scale = (p.scale > 0.0f && p.scale != 1.0f);
     for (uint j = 0u; j < 2u; ++j) {
         uint idx = start + j * 256u + tid;
         if (idx < p.unpadded_vocab) {
             float v = logits[idx];
+            if (has_scale) {
+                v *= p.scale;
+            }
             if (p.softcap > 0.0f) {
                 v = ops_tanh(v / p.softcap) * p.softcap;
+            }
+            if (has_scale || p.softcap > 0.0f) {
                 logits[idx] = v;
             }
             if (v > best_v || (v == best_v && idx < best_i)) {
@@ -12276,17 +12288,18 @@ struct OpsQkRopeParams {
     uint n_heads;
     uint head_dim;
     uint base_pos;
-    uint has_norm;
+    uint has_norm;   // 0 = none, 1 = weighted gamma, 2 = unweighted
     float eps;
-    float rope_theta;
-    uint pad0;
+    float rope_theta; // <= 0.0 = NoPE (skip rotation)
+    float scale;      // <= 0.0 or 1.0 = no extra scaling
 };
 
-// In-place per-head RMSNorm (shared `gamma[head_dim]`) + NeoX half-split RoPE.
+// In-place per-head RMSNorm (optional weighted `gamma[head_dim]` or unweighted) + optional scale + NeoX half-split RoPE.
 // Grid: (n_heads, count, 1), TG = 32 (1 SIMD/head, supports head_dim <= 256 even).
 kernel void ops_qk_norm_rope(device float *buf [[buffer(0)]],
                              device const float *gamma [[buffer(1)]],
                              constant OpsQkRopeParams &p [[buffer(2)]],
+                             constant OpsTreeMeta &tm [[buffer(3)]],
                              uint2 tgid [[threadgroup_position_in_grid]],
                              uint lane [[thread_index_in_simdgroup]]) {
     uint h = tgid.x;
@@ -12308,19 +12321,27 @@ kernel void ops_qk_norm_rope(device float *buf [[buffer(0)]],
             sq += a * a + b * b;
         }
     }
-    float inv = (p.has_norm != 0u) ? rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps) : 1.0f;
-    float pos = float(p.base_pos + t);
+    float sc = (p.scale > 0.0f) ? p.scale : 1.0f;
+    float inv = ((p.has_norm != 0u) ? rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps) : 1.0f) * sc;
+    bool use_gamma = (p.has_norm == 1u);
+    bool do_rope = (p.rope_theta > 0.0f);
+    float pos = float(p.base_pos + ((tm.tree_mode != 0u && t < 16u) ? uint(tm.depths[t]) : t));
     float inv_hd = 2.0f / float(p.head_dim);
     for (uint e = 0u; e < pairs; ++e) {
         uint d = e * 32u + lane;
         if (d < half_hd) {
-            float a = lo[e] * inv * ((p.has_norm != 0u) ? gamma[d] : 1.0f);
-            float b = hi[e] * inv * ((p.has_norm != 0u) ? gamma[half_hd + d] : 1.0f);
-            float ang = pos * pow(p.rope_theta, -float(d) * inv_hd);
-            float s = sin(ang);
-            float c = cos(ang);
-            buf[base + d]           = a * c - b * s;
-            buf[base + half_hd + d] = b * c + a * s;
+            float a = lo[e] * inv * (use_gamma ? gamma[d] : 1.0f);
+            float b = hi[e] * inv * (use_gamma ? gamma[half_hd + d] : 1.0f);
+            if (do_rope) {
+                float ang = pos * pow(p.rope_theta, -float(d) * inv_hd);
+                float s = sin(ang);
+                float c = cos(ang);
+                buf[base + d]           = a * c - b * s;
+                buf[base + half_hd + d] = b * c + a * s;
+            } else {
+                buf[base + d]           = a;
+                buf[base + half_hd + d] = b;
+            }
         }
     }
 }
@@ -12416,7 +12437,7 @@ struct OpsBatchHeadParams {
     uint write_f16;      // 0 = argmax -> win_ids/win_vals; 1 = write FP16 logits[count, unpadded_vocab]
     float softcap;
     uint n_tiles;
-    uint pad0;
+    float logit_scale;
 };
 
 // Convert X[M, cols] FP32 -> X_h[M, cols] FP16 and exact FP32 group-64 sums X_sum[M, cols/64].
@@ -12533,6 +12554,7 @@ kernel void ops_affine4_batch_head(device const half *x_h [[buffer(0)]],
             #define BH_DONE(K) do { \
                 float v = simd_sum(a##K); \
                 if (lane == 0u) { \
+                    if (p.logit_scale > 0.0f && p.logit_scale != 1.0f) v *= p.logit_scale; \
                     if (p.write_f16 != 0u) { \
                         logits_f16[ulong(K) * p.unpadded_vocab + r] = half(clamp(v, -65504.0f, 65504.0f)); \
                     } else { \
@@ -12722,6 +12744,7 @@ static inline void ops_aff4_bh_u4nax_impl(device half *x_h,
                         uint cc = lane + col_j * 32u;
                         if (int(cc) < n_rem) {
                             float v = smem[tk * 128u + cc];
+                            if (p.logit_scale > 0.0f && p.logit_scale != 1.0f) v *= p.logit_scale;
                             if (p.softcap > 0.0f) v = ops_tanh(v / p.softcap) * p.softcap;
                             uint r_id = n0 + cc;
                             if (v > bv[s_i] || (v == bv[s_i] && r_id < bi[s_i])) { bv[s_i] = v; bi[s_i] = r_id; }

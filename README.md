@@ -247,6 +247,7 @@ Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-voc
 | Architecture | Execution path | Context, vision & speculation |
 | --- | --- | --- |
 | **Inkling-2 & Inkling-2-Mini** (`inkling2*`, `inkling2_loop*`) | Built on shared modular `ops` layer (`OpsTape`, Metal 4.1 NAX16/NAX64 grouped MoE, 4-tier 16-lane coalesced NVFP4/MXFP8 MoE, `ops_attn_split_nax`, & Metal 3.2 fallback): looped 3-pass core, mixed NVFP4 + MXFP8 + Affine 4-bit MoE, sliding + global banded rel-bias attention with sinks & sigmoid gates, static/dynamic k=4 short convs, Block AttentionResidual, loop MessageControllers | Up to **131,072** tokens; FP16 & **INT8 KV**; branching-tree **DFlash2** & native **8-token DSpark/MTP** (`mtp.safetensors`); bounded SLRU expert caps down to **10 GiB** (`0 B` swap) |
+| **Muse-Glimmer** (`muse_glimmer*`) | Built on shared modular `ops` layer (`OpsTape`): unweighted embedding RMSNorm, 3:1 SWA-RoPE / Full-NoPE GQA with sigmoid output gate, 4× unit-offset sandwich RMSNorms, SwiGLU MLP, `output_multiplier` + logit softcapping, ATEM dynamic tool calling | Up to **131,072** tokens; FP16 & **INT8 KV**; on-load `--quant` (`mxfp4`/`nvfp4`/`bf16`); branching-tree **DFlash2** & prefix-cache cloning |
 | **Mistral Large 5** (`mistral_large5`) | Metal 4.1 NAX & Metal 3 prefill/decode: 3-stream wide residual, multi-step GDP, sparse-indexer MQA, clamped squared-ReLU MoE (including 2-bit routed experts) | Up to **131,072** tokens (DSA sparse indexer); native **MTP** |
 | **Qwen4 MoE** (`qwen4_moe_text`) | 4-stream hyperconnections, sharded n-gram PLE, hybrid GatedDeltaNet + GQA, routed/shared MoE with hit/miss GPU-I/O overlap | Up to **1M** config limit via **Sparse QSA** (tested to 120K); FP16 & **INT8 KV**; **native ViT + 3D MRoPE**; **DFlash2** & native **4-stream MTP** |
 | **Qwen3.5 / Qwen3-Next** (`qwen3_5*`, `qwen3_next`) | Metal 4.1 single-CB execution (BF16, 8-bit, 4-bit, and Walsh-Hadamard 2-bit NAX prefill) | Dense BF16/quantized and hybrid MoE; **native ViT + 3D MRoPE** |
@@ -254,7 +255,7 @@ Measured with [`examples/quant_kld.rs`](examples/quant_kld.rs) over 261 full-voc
 ## Repository layout
 
 - `src/ops.rs`, `native/ops.{metal,inc}` - reusable, model-agnostic Metal 4.1 `MTL4` auto-hazard concurrent GPU primitives (`OpsTape`: norms, 2D-parallel short convs, Block AttentionResidual, hardware NAX & GQA-grouped FlashAttention, NAX dense BF16 GEMM, fused multi-projection decode & greedy LM head, Metal 4.1 NAX & Metal 3.2 grouped/decode MoE across NVFP4/MXFP8/Affine4) so new architectures compose existing optimized kernels instead of rewriting GEMM/MoE/Attention from scratch.
-- `src/inkling2.rs`, `src/dspark.rs` - modular Inkling-2 / Inkling-2-Mini decoder and native 8-token DSpark/MTP speculative drafter (`mtp.safetensors`, zero-sync GPU Markov RNN, bit-exact rollback) composed on `src/ops.rs`.
+- `src/inkling2.rs`, `src/muse_glimmer.rs`, `src/dspark.rs` - modular Inkling-2 / Inkling-2-Mini and Muse-Glimmer decoders plus native 8-token DSpark/MTP speculative drafter composed on `src/ops.rs`.
 
 - `src/quant.rs`, `native/quant.{metal,inc}` - 12-format weight quantization, dynamic activation quant, Metal 4.1 NAX and 4-row SIMD kernels.
 - `src/vision.rs`, `native/vision.{metal,m}` - Apple `ImageIO`/`CoreGraphics` image decode, single-CB Metal ViT encoder, and 3D interleaved MRoPE.

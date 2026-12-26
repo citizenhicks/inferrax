@@ -113,6 +113,7 @@ typedef struct {
     uint32_t vocab;
     uint32_t unpadded_vocab;
     float softcap;
+    float scale;
 } OpsLogitParams;
 
 typedef struct {
@@ -132,7 +133,7 @@ typedef struct {
     uint32_t has_norm;
     float eps;
     float rope_theta;
-    uint32_t pad0;
+    float scale;
 } OpsQkRopeParams;
 
 typedef struct {
@@ -150,7 +151,7 @@ typedef struct {
     uint32_t write_f16;
     float softcap;
     uint32_t n_tiles;
-    uint32_t pad0;
+    float logit_scale;
 } OpsBatchHeadParams;
 
 typedef struct {
@@ -331,6 +332,7 @@ typedef struct {
     uint32_t unpadded_vocab;
     uint32_t cols;
     float softcap;
+    float scale;
 } OpsAff4GreedyParams;
 
 typedef struct {
@@ -1350,7 +1352,8 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
             break;
         case OpsOpQkNormRope:
             HZ_IN(0); HZ_OUT(0);
-            if (c->p.qk_rope.has_norm) HZ_IN(1);
+            if (c->p.qk_rope.has_norm == 1u) HZ_IN(1);
+            if (c->b[2].buf) HZ_IN(2);
             break;
         case OpsOpSwigluMul:
             HZ_IN(0); HZ_IN(1); HZ_OUT(2);
@@ -3126,7 +3129,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
 
                             OpsBatchHeadParams bp = {
                                 1u, c->proj.layout.cols, lp.vocab, lp.unpadded_vocab,
-                                0u, lp.softcap, tiles, 0u
+                                0u, lp.softcap, tiles, lp.scale
                             };
                             bool use_head_nax = (st->affine4_batch_head_nax != nil);
                             [enc setComputePipelineState:use_head_nax
@@ -3144,7 +3147,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                             [enc dispatchThreadgroups:MTLSizeMake(tiles, 1, 1)
                                 threadsPerThreadgroup:MTLSizeMake(use_head_nax ? 128 : 256, 1, 1)];
                         } else {
-                            OpsAff4GreedyParams gp = {lp.vocab, lp.unpadded_vocab, c->proj.layout.cols, lp.softcap};
+                            OpsAff4GreedyParams gp = {lp.vocab, lp.unpadded_vocab, c->proj.layout.cols, lp.softcap, lp.scale};
                             [enc setComputePipelineState:st->affine4_greedy_head];
                             [enc setBuffer:xf offset:c->b[0].off atIndex:0];
                             [enc setBuffer:wb offset:w_off atIndex:1];
@@ -3218,10 +3221,13 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                 case OpsOpQkNormRope: {
                     id<MTLBuffer> xb = ops_buf(c->b[0]);
                     id<MTLBuffer> gb = ops_buf(c->b[1]) ?: xb;
+                    id<MTLBuffer> tm = ops_buf(c->b[2]);
                     [enc setComputePipelineState:st->qk_norm_rope];
                     [enc setBuffer:xb offset:c->b[0].off atIndex:0];
                     [enc setBuffer:gb offset:c->b[1].buf ? c->b[1].off : 0 atIndex:1];
                     [enc setBytes:&c->p.qk_rope length:sizeof(c->p.qk_rope) atIndex:2];
+                    if (tm) [enc setBuffer:tm offset:c->b[2].off atIndex:3];
+                    else    [enc setBytes:&kOpsZeroTreeMeta length:sizeof(kOpsZeroTreeMeta) atIndex:3];
                     [enc dispatchThreadgroups:MTLSizeMake(c->p.qk_rope.n_heads, c->p.qk_rope.count, 1)
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     break;
@@ -3356,7 +3362,7 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
                                 [enc dispatchThreads:MTLSizeMake(nv, 1, 1)
                                threadsPerThreadgroup:MTLSizeMake(MIN((size_t)256, (size_t)nv), 1, 1)];
                             } else {
-                                OpsLogitParams lp = {bp.vocab, bp.unpadded_vocab, bp.softcap};
+                                OpsLogitParams lp = {bp.vocab, bp.unpadded_vocab, bp.softcap, bp.logit_scale};
                                 [enc setComputePipelineState:st->logit_softcap_greedy];
                                 [enc setBuffer:lfb offset:c->b[6].off atIndex:0];
                                 [enc setBuffer:wids offset:c->b[3].off + (size_t)t * bp.n_tiles * 4u atIndex:1];
